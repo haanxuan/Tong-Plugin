@@ -1,0 +1,308 @@
+import test, { after } from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { EventEmitter } from "node:events"
+import { setTimeout as delay } from "node:timers/promises"
+
+// 此文件单独运行在测试进程中，配置读写全部放进临时目录。
+const workspace = process.cwd()
+const directory = await fs.mkdtemp(
+  path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), "tong-config-test-"),
+)
+process.chdir(directory)
+let hostConfig
+after(async () => {
+  if (hostConfig)
+    await Promise.all(Object.values(hostConfig.watcher).map(watcher => watcher.close()))
+  process.chdir(workspace)
+  await fs.rm(directory, { recursive: true, force: true })
+})
+
+const { configPath, validateConfig, saveConfig, loadConfig } = await import("../core/config.js")
+const { ctx } = await import("../core/context.js")
+const { default: TongAdapter } = await import("../adapter/index.js")
+const { default: TongRuntime } = await import("../core/runtime.js")
+const { supportGuoba } = await import("../guoba.support.js")
+globalThis.plugin = class {
+  constructor(settings) {
+    Object.assign(this, settings)
+  }
+}
+const { TongCommand } = await import("../apps/tong.js")
+
+async function until(condition) {
+  const deadline = Date.now() + 6000
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("等待配置自动生效超时")
+    await delay(20)
+  }
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => (resolve = done))
+  return { promise, resolve }
+}
+
+async function fixture(t, input = {}) {
+  t.mock.method(TongAdapter.prototype, "runSync", async () => {})
+  const config = await saveConfig(input)
+  const bot = Object.assign(new EventEmitter(), {
+    adapter: [],
+    logs: [],
+    makeLog(level, message) {
+      this.logs.push({ level, message })
+    },
+  })
+  const runtime = new TongRuntime(config, bot, {})
+  runtime.start(true)
+  t.after(async () => {
+    await runtime.close()
+    ctx.config = null
+  })
+  return { runtime, bot, config }
+}
+
+async function commandFixture(t, online = 2) {
+  t.mock.method(TongAdapter.prototype, "runSync", async () => {})
+  const bot = Object.assign(new EventEmitter(), {
+    adapter: [],
+    stat: { online },
+    makeLog() {},
+  })
+  const previousBot = globalThis.Bot
+  globalThis.Bot = bot
+  t.after(async () => {
+    await ctx.runtime?.close()
+    ctx.config = null
+    globalThis.Bot = previousBot
+  })
+  await saveConfig({})
+  if (!hostConfig) {
+    await fs.cp(
+      new URL("../../../config/default_config/", import.meta.url),
+      path.join(directory, "config/default_config"),
+      { recursive: true },
+    )
+    hostConfig = (await import("../../../lib/config/config.js")).default
+  }
+  return bot
+}
+
+test("旧版 TRSS 无清理接口时可初始化、重载和热更新配置，退出后释放资源", async t => {
+  const bot = await commandFixture(t, 0)
+  await new TongCommand().init()
+  const previous = ctx.runtime
+  assert.deepEqual(bot.adapter, [previous.adapter])
+  assert.equal(previous.adapter.active, false)
+  bot.stat.online = 2
+  previous.adapter.load()
+  assert.equal(previous.adapter.active, true)
+
+  await new TongCommand().init()
+  const current = ctx.runtime
+  assert.notEqual(current, previous)
+  assert.equal(previous.closed, true)
+  assert.equal(previous.adapter.api.controller.signal.aborted, true)
+  assert.deepEqual(bot.adapter, [current.adapter])
+  assert.equal(current.adapter.active, true)
+  assert.equal(bot.listenerCount("exit"), 2)
+
+  await saveConfig({ permission: "admin" })
+  await until(() => current.adapter.config.permission === "admin")
+  assert.deepEqual(bot.adapter, [current.adapter])
+  assert.equal(bot.listenerCount("exit"), 2)
+  bot.emit("exit")
+  await current.close()
+  assert.equal(ctx.runtime, null)
+  assert.equal(bot.adapter.length, 0)
+  assert.equal(bot.listenerCount("exit"), 0)
+})
+
+test("新版 TRSS 继续注册清理与恢复回调，卸载及恢复后只有一个适配器", async t => {
+  const bot = await commandFixture(t)
+  const command = new TongCommand()
+  let dispose, restore
+  command.addCleanup = (cleanup, resume) => {
+    dispose = cleanup
+    restore = resume
+  }
+  await command.init()
+  const runtime = ctx.runtime
+  assert.equal(runtime.adapter.active, true)
+  await dispose()
+  assert.equal(ctx.runtime, null)
+  assert.equal(bot.adapter.length, 0)
+  assert.equal(bot.listenerCount("exit"), 0)
+  await restore()
+  assert.equal(ctx.runtime, runtime)
+  assert.deepEqual(bot.adapter, [runtime.adapter])
+  assert.equal(runtime.adapter.active, true)
+  assert.equal(bot.listenerCount("exit"), 2)
+})
+
+test("旧版 TRSS 初始化失败后不遗留适配器和退出监听", async t => {
+  const bot = await commandFixture(t)
+  t.mock.method(TongAdapter.prototype, "load", () => {
+    throw new Error("test-load-failure")
+  })
+  await assert.rejects(new TongCommand().init(), /test-load-failure/)
+  assert.equal(ctx.runtime, null)
+  assert.equal(bot.adapter.length, 0)
+  assert.equal(bot.listenerCount("exit"), 0)
+})
+
+test("保存 YAML 自动更新权限和默认协议，保留已有 QQ、群消息回执和连接缓存", async t => {
+  const { runtime, bot, config } = await fixture(t)
+  const command = new TongCommand()
+  const previous = runtime.adapter
+  const account = { ws: { readyState: 1 } }
+  bot[123456] = account
+  previous.loginMessages.set("receipt", Date.now() + 300000)
+  previous.connectionCache.set("instance", { id: "connection", revision: 3, fingerprint: "hash" })
+  await saveConfig({ ...config, permission: "all", defaultProtocol: "Mac" })
+  await until(() => ctx.config.permission === "all")
+  assert.equal(ctx.config.defaultProtocol, "Mac")
+  assert.ok(command.rule.every(rule => rule.permission === "all"))
+  assert.equal(previous.api.controller.signal.aborted, true)
+  assert.equal(runtime.adapter.active, true)
+  assert.deepEqual(bot.adapter, [runtime.adapter])
+  assert.equal(bot[123456], account)
+  assert.deepEqual(runtime.adapter.connectionCache.get("instance"), {
+    id: "connection", revision: 3, fingerprint: "hash",
+  })
+  await runtime.adapter.login({ messageKey: "receipt", key: "duplicate" }, () => assert.fail())
+  assert.equal(runtime.adapter.pending.size, 0)
+})
+
+test("错误、空白或丢失的配置保留运行中配置，修复或原子替换后恢复自动生效", async t => {
+  const { runtime, bot } = await fixture(t)
+  const previous = runtime.adapter
+  const warnings = () => bot.logs.filter(row => row.level === "warn").length
+  for (const content of ["password: [private-secret", "", "permission: invalid"]) {
+    const count = warnings()
+    await fs.writeFile(configPath, content)
+    await until(() => warnings() > count)
+    assert.equal(runtime.adapter, previous)
+    assert.equal(previous.api.controller.signal.aborted, false)
+    assert.equal(await fs.readFile(configPath, "utf8"), content)
+  }
+  assert.ok(bot.logs.every(row => !row.message.includes("private-secret")))
+  const count = warnings()
+  await fs.unlink(configPath)
+  await until(() => warnings() > count)
+  await assert.rejects(fs.stat(configPath), { code: "ENOENT" })
+  const replacement = path.join(directory, "replacement.yaml")
+  await fs.writeFile(replacement, "permission: admin\n")
+  await fs.rename(replacement, configPath)
+  await until(() => ctx.config.permission === "admin")
+  assert.notEqual(runtime.adapter, previous)
+  // 再次替换已有文件，覆盖编辑器常用的保存方式。
+  await fs.writeFile(replacement, "permission: owner\n")
+  await fs.rename(replacement, configPath)
+  await until(() => ctx.config.permission === "owner")
+})
+
+test("等待当前任务结束再应用最新配置，等待中的命令不能沿用收紧前的权限", async t => {
+  const { runtime, config } = await fixture(t, { permission: "all" })
+  const previous = runtime.adapter
+  const started = deferred()
+  const finish = deferred()
+  const current = runtime.run(async adapter => {
+    started.resolve()
+    await finish.promise
+    assert.equal(adapter, previous)
+    assert.equal(adapter.controller.signal.aborted, false)
+  })
+  await started.promise
+  const first = runtime.update({ ...config, defaultProtocol: "Mac" })
+  await delay(0)
+  const latest = runtime.update({ ...config, permission: "master", defaultProtocol: "Mac" })
+  let executed = false
+  const command = new TongCommand()
+  const replies = []
+  command.e = { isMaster: false }
+  command.reply = async message => replies.push(message)
+  const waiting = command.execute(() => { executed = true })
+  assert.equal(ctx.config.permission, "all")
+  assert.equal(runtime.adapter, previous)
+  finish.resolve()
+  await current
+  assert.equal(await first, false)
+  assert.equal(await latest, true)
+  await waiting
+  assert.equal(executed, false)
+  assert.match(replies[0], /权限已更新/)
+  assert.equal(ctx.config.permission, "master")
+  assert.equal(ctx.config.defaultProtocol, "Mac")
+})
+
+test("配置不变时跳过重载，禁用后可重新启用，切换管理服务不复用旧连接缓存", async t => {
+  const { runtime, config, bot } = await fixture(t)
+  const previous = runtime.adapter
+  assert.equal(await runtime.update({ ...config }), false)
+  assert.equal(runtime.adapter, previous)
+  runtime.adapter.connectionCache.set("instance", { revision: 1 })
+  runtime.adapter.loginMessages.set("receipt", Date.now() + 100000)
+  bot[123456] = { ws: { readyState: 1 } }
+  await runtime.update({ ...config, enabled: false })
+  assert.equal(runtime.adapter.active, false)
+  assert.equal(bot[123456].ws.readyState, 1)
+  await runtime.update(config)
+  assert.equal(runtime.adapter.active, true)
+  assert.equal(runtime.adapter.connectionCache.size, 1)
+  const active = runtime.adapter
+  assert.throws(() => runtime.update({ ...config, permission: "invalid" }))
+  assert.equal(runtime.adapter, active)
+  await runtime.update({ ...config, baseUrl: "http://127.0.0.1:8081" })
+  assert.equal(runtime.adapter.connectionCache.size, 0)
+  assert.equal(runtime.adapter.loginMessages.has("receipt"), true)
+  assert.equal(runtime.adapter.api.baseUrl, "http://127.0.0.1:8081/admin/api")
+})
+
+test("卸载会取消等待中的配置切换并停止文件监听，不重新注册适配器", async t => {
+  const { runtime, config, bot } = await fixture(t)
+  const started = deferred()
+  const current = runtime.run(async adapter => {
+    started.resolve()
+    await new Promise(resolve => adapter.controller.signal.addEventListener("abort", resolve, { once: true }))
+  })
+  await started.promise
+  const update = runtime.update({ ...config, defaultProtocol: "Mac" })
+  await delay(0)
+  await runtime.close()
+  await current
+  assert.equal(await update, false)
+  assert.equal(ctx.runtime, null)
+  assert.equal(bot.adapter.length, 0)
+  await saveConfig({ ...config, permission: "all" })
+  await delay(1500)
+  assert.equal(bot.adapter.length, 0)
+  assert.equal(ctx.runtime, null)
+})
+
+test("锅巴保存后自动生效，空密码和令牌保留旧值，校验失败不覆盖文件", async t => {
+  const { runtime } = await fixture(t, {
+    password: "test-password",
+    oneBot: { accessToken: "test-token" },
+  })
+  const Result = {
+    ok: (_, message) => ({ ok: true, message }),
+    error: message => ({ ok: false, message }),
+  }
+  const panel = supportGuoba().configInfo
+  const result = await panel.setConfigData({ permission: "all", password: "", "oneBot.accessToken": "" }, { Result })
+  assert.equal(result.ok, true)
+  assert.equal(result.message, "Tong 配置 已保存")
+  await until(() => runtime.adapter.config.permission === "all")
+  assert.equal(runtime.adapter.config.password, "test-password")
+  assert.equal(runtime.adapter.config.oneBot.accessToken, "test-token")
+  const previous = await fs.readFile(configPath, "utf8")
+  const invalid = await panel.setConfigData({ permission: "invalid" }, { Result })
+  assert.equal(invalid.ok, false)
+  assert.equal(await fs.readFile(configPath, "utf8"), previous)
+  assert.equal((await loadConfig()).permission, "all")
+  assert.equal(validateConfig(runtime.adapter.config).permission, "all")
+})
