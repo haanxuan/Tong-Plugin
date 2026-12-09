@@ -1,4 +1,5 @@
 import { ctx } from "../core/context.js"
+import { translateStatus } from "../core/errors.js"
 import { connectionStatus } from "../core/onebot.js"
 import { defaults, loadConfig } from "../core/config.js"
 import TongRuntime from "../core/runtime.js"
@@ -77,7 +78,7 @@ export class TongCommand extends plugin {
       await (ctx.runtime ? ctx.runtime.run(run) : run(ctx.adapter))
     } catch (err) {
       if (err.name !== "AbortError")
-        await this.reply(`${err.qqLoggedIn ? "" : errorPrefix}${err.message}`, true)
+        await this.reply(`${err.qqLoggedIn ? "" : errorPrefix}${translateStatus(err)}`, true)
     }
     return true
   }
@@ -125,8 +126,8 @@ export class TongCommand extends plugin {
           `协议：${row.profile}`,
           `QQ状态：${row.online ? "在线" : row.state}；实例：${row.id}`,
           `OneBot：${status ? status.state || "等待连接" : connection ? "等待连接" : "尚未配置"}`,
-          ...(row.error ? [`登录错误：${row.error}`] : []),
-          ...(status?.error ? [`连接错误：${status.error}`] : []),
+          ...(row.error ? [`登录错误：${translateStatus(row.error)}`] : []),
+          ...(status?.error ? [`连接错误：${translateStatus(status.error)}`] : []),
           ...(adapter.syncErrors.get("global")
             ? [`配置错误：${adapter.syncErrors.get("global")}`]
             : []),

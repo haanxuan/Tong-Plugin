@@ -14,6 +14,7 @@ import TongAdapter, { loginInstanceName } from "../adapter/index.js"
 import { loginRequest } from "../core/login.js"
 import TongRuntime from "../core/runtime.js"
 
+import { translateStatus } from "../core/errors.js"
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF2kAAAAASUVORK5CYII=",
   "base64",
@@ -233,6 +234,20 @@ async function fixture(t, overrides = {}) {
   })
   return { config, state, bot, adapter, api: adapter.api }
 }
+
+test("Tong.Bot 登录及运行状态码显示中文，并保留未知码诊断信息", () => {
+  assert.equal(
+    translateStatus("QR_EXPIRED"),
+    "二维码已过期，请重新发送登录命令获取新二维码。",
+  )
+  assert.equal(
+    translateStatus({ code: "QR_CANCELLED", message: "QR_CANCELLED" }),
+    "扫码登录已取消，请重新发送登录命令。",
+  )
+  assert.match(translateStatus("登录失败：LOGIN_ACCOUNT_MISMATCH"), /QQ 与目标账号不一致/)
+  assert.match(translateStatus("NEW_LOGIN_ERROR"), /未知错误码.*NEW_LOGIN_ERROR/)
+  assert.equal(translateStatus("签名服务暂时不可用"), "签名服务暂时不可用")
+})
 
 test("配置兼容旧 YAML，默认 Linux 与嵌套 OneBot 默认值", () => {
   const config = validateConfig({
@@ -850,7 +865,11 @@ test("登录失败仅引用回复简短错误，支持从 sender 获取触发者
   ctx.adapter = adapter
   try {
     await command.Login()
-    assert.deepEqual(replies, [{ message: "登录失败：QR_TLV_UNSUPPORTED", quote: true }])
+    assert.deepEqual(replies, [{
+      message:
+        "登录失败：QQ 返回了当前暂不支持的扫码验证信息，请重新获取二维码；如持续出现，请更新 Tong.Bot 或查看状态。",
+      quote: true,
+    }])
     assert.equal(state.instances.length, 0)
     assert.equal(state.deletes, 1)
     const created = state.requests.find(row => row.path === "/instances" && row.method === "POST")
@@ -981,7 +1000,10 @@ test("登录快速失败后仍忽略原消息的其他 Bot 副本，新发送的
   assert.equal(state.deletes, 2)
   assert.deepEqual(
     replies.map(reply => reply.message),
-    ["登录失败：QR_TLV_UNSUPPORTED", "登录失败：QR_TLV_UNSUPPORTED"],
+    [
+      "登录失败：QQ 返回了当前暂不支持的扫码验证信息，请重新获取二维码；如持续出现，请更新 Tong.Bot 或查看状态。",
+      "登录失败：QQ 返回了当前暂不支持的扫码验证信息，请重新获取二维码；如持续出现，请更新 Tong.Bot 或查看状态。",
+    ],
   )
 })
 
