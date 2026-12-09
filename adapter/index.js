@@ -7,6 +7,7 @@ import {
   connectionFingerprint,
   sameConnection,
   nodeConnected,
+  connectionStatus,
 } from "../core/onebot.js"
 
 export function loginInstanceName(requesterId, date = new Date()) {
@@ -49,7 +50,7 @@ export default class TongAdapter {
     this.active = true
     this.exitHandler = () => this.close()
     this.host.on("exit", this.exitHandler)
-    this.log("info", `消息通道：OneBot 反向 WebSocket；目标 ${this.settings.url}`)
+    this.log("info", `消息通道：Tong.Bot 全局 OneBot 反向 WebSocket；目标 ${this.settings.url}`)
     this.syncTask = this.runSync()
   }
 
@@ -71,16 +72,18 @@ export default class TongAdapter {
     if (this.syncPromise) return this.syncPromise
     this.syncPromise = (async () => {
       const rows = await this.api.instances({ signal: this.controller.signal })
-      for (const row of rows) {
-        if (!this.active || !this.selected(row) || !row.uin || row.transferSuspended) continue
+      const hasAccounts = rows.some(
+        row => this.active && this.selected(row) && row.uin && !row.transferSuspended,
+      )
+      if (hasAccounts) {
         try {
-          await this.ensureConnection(row)
-          this.syncErrors.delete(row.id)
+          await this.ensureConnection()
+          this.syncErrors.delete("global")
         } catch (err) {
-          if (!this.active) break
-          if (this.syncErrors.get(row.id) !== err.message)
-            this.log("warn", `QQ ${row.uin} OneBot 配置失败：${err.message}`)
-          this.syncErrors.set(row.id, err.message)
+          if (!this.active) return rows
+          if (this.syncErrors.get("global") !== err.message)
+            this.log("warn", `全局 OneBot 配置同步失败：${err.message}`)
+          this.syncErrors.set("global", err.message)
         }
       }
       return rows
@@ -91,54 +94,66 @@ export default class TongAdapter {
   }
 
   ensureConnection(row) {
-    if (this.connectionTasks.has(row.id)) return this.connectionTasks.get(row.id)
-    const task = this.configureConnection(row).finally(() => this.connectionTasks.delete(row.id))
-    this.connectionTasks.set(row.id, task)
+    if (row && !this.selected(row)) return Promise.reject(new Error("此实例不在 instanceIds 中"))
+    if (row && !row.uin) return Promise.reject(new Error("QQ 尚未绑定，请先扫码登录"))
+    const existingBot = row?.uin && this.host[row.uin]
+    if (existingBot && existingBot.adapter?.name !== "OneBotv11")
+      return Promise.reject(
+        new Error(
+          `QQ ${row.uin} 已由 ${existingBot.adapter?.name || "其他适配器"} 接入，请先停止原适配器中的该账号`,
+        ),
+      )
+    const key = "global"
+    if (this.connectionTasks.has(key)) return this.connectionTasks.get(key)
+    const task = this.configureConnection().finally(() => this.connectionTasks.delete(key))
+    this.connectionTasks.set(key, task)
     return task
   }
 
-  async configureConnection(row) {
-    if (!this.selected(row)) throw new Error("此实例不在 instanceIds 中")
-    if (!row.uin) throw new Error("QQ 尚未绑定，请先扫码登录")
-    const existingBot = this.host[row.uin]
-    if (existingBot && existingBot.adapter?.name !== "OneBotv11")
-      throw new Error(
-        `QQ ${row.uin} 已由 ${existingBot.adapter?.name || "其他适配器"} 接入，请先停止原适配器中的该账号`,
-      )
+  async configureConnection() {
     const signal = this.controller.signal
-    const body = { ...this.settings, instanceId: row.id }
+    const body = { ...this.settings, instanceId: "*" }
+    const matchesName = item => item.name.toLowerCase() === body.name.toLowerCase()
     const apply = async () => {
       const connections = await this.api.connections({ signal })
-      const cached = this.connectionCache.get(row.id)
+      const cached = this.connectionCache.get("global")
       const own = connections.find(
         item =>
-          item.instanceId === row.id &&
-          (item.name.toLowerCase() === body.name.toLowerCase() ||
-            (cached && item.id === cached.id && item.name === cached.name)),
+          item.instanceId === "*" &&
+          (matchesName(item) || (cached && item.id === cached.id && item.name === cached.name)),
       )
-      if (own && own.kind !== "reverse_ws")
+      const legacy = connections.filter(item => item.instanceId !== "*" && matchesName(item))
+      const legacyKindConflict = !own && legacy.some(item => item.kind !== "reverse_ws")
+      if ((own && own.kind !== "reverse_ws") || legacyKindConflict)
         throw new Error(`连接名 ${body.name} 已被其他连接类型使用，请更换 oneBot.name`)
+      const legacyReverse = legacy.filter(item => item.kind === "reverse_ws")
+      const target = own ?? legacyReverse[0]
       if (
-        !own &&
-        connections.some(item => item.instanceId === row.id && item.kind === "reverse_ws")
+        !target &&
+        connections.some(item => item.instanceId === "*" && item.kind === "reverse_ws")
       )
         throw new Error(
-          "此实例已有其他反向 WS 连接；请在管理台确认后修改 oneBot.name 复用，或移除旧连接",
+          "Tong.Bot 已有其他全局反向 WS 连接；请在管理台确认后修改 oneBot.name 复用，或移除旧连接",
         )
-      const unchanged = own && sameConnection(own, body, cached)
+      const unchanged = target?.instanceId === "*" && sameConnection(target, body, cached)
       const result = unchanged
-        ? own
-        : own
-          ? await this.api.updateConnection(own.id, { ...body, revision: own.revision }, signal)
+        ? target
+        : target
+          ? await this.api.updateConnection(target.id, { ...body, revision: target.revision }, signal)
           : await this.api.createConnection(body, signal)
-      this.connectionCache.set(row.id, {
+      this.connectionCache.set("global", {
         id: result.id,
         name: result.name,
         revision: result.revision,
         fingerprint: connectionFingerprint(body),
       })
-      if (!unchanged)
-        this.log("info", `QQ ${row.uin} OneBot 反向 WS 配置已${own ? "更新" : "创建"}`)
+      if (!unchanged) {
+        const action = target ? (target.instanceId === "*" ? "更新" : "迁移") : "创建"
+        this.log("info", `Tong.Bot 全局 OneBot 反向 WS 配置已${action}`)
+      }
+      // 旧版插件为每个 QQ 创建同名连接；迁移到 * 后删除重复项，避免全局与账号级连接并行收消息。
+      for (const item of legacyReverse)
+        if (item.id !== result.id) await this.api.deleteConnection(item.id, item.revision, signal)
       return result
     }
     try {
@@ -159,23 +174,25 @@ export default class TongAdapter {
   async waitForOneBot(row, connection) {
     const signal = this.controller.signal
     const deadline = Date.now() + this.config.oneBot.connectTimeoutSeconds * 1000
+    let status = connectionStatus(connection, row.id)
     while (Date.now() < deadline) {
       signal.throwIfAborted()
       const bot = this.host[row.uin]
       if (
-        nodeConnected(connection) &&
+        nodeConnected(connection, row.id) &&
         bot?.adapter?.name === "OneBotv11" &&
         bot.ws?.readyState === 1 &&
         String(bot.info?.user_id) === String(row.uin)
       )
         return connection
-      if (connection.status?.state === "error")
+      if (status?.state === "error")
         throw new Error(
-          `QQ 已登录，但 OneBot 连接失败：${connection.status.error || "请检查目标地址与令牌"}`,
+          `QQ 已登录，但 OneBot 连接失败：${status.error || "请检查目标地址与令牌"}`,
         )
       await delay(this.config.pollIntervalMs, undefined, { signal })
       connection = (await this.api.connections({ signal })).find(item => item.id === connection.id)
       if (!connection) throw new Error("QQ 已登录，但 OneBot 连接配置已被删除")
+      status = connectionStatus(connection, row.id)
     }
     throw new Error(
       "QQ 已登录，OneBot 配置已保存，但尚未确认 Yunzai 接入；请检查云崽是否已重启、OneBotv11 入口及连接地址，可用 #Tong状态 查看",
@@ -301,8 +318,6 @@ export default class TongAdapter {
     } catch (err) {
       if (err.status !== 404) throw err
     }
-    this.connectionCache.delete(instanceId)
-    this.syncErrors.delete(instanceId)
     return false
   }
 

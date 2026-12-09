@@ -161,7 +161,7 @@ test("保存 YAML 自动更新权限和默认协议，保留已有 QQ、群消�
   const account = { ws: { readyState: 1 } }
   bot[123456] = account
   previous.loginMessages.set("receipt", Date.now() + 300000)
-  previous.connectionCache.set("instance", { id: "connection", revision: 3, fingerprint: "hash" })
+  previous.connectionCache.set("global", { id: "connection", revision: 3, fingerprint: "hash" })
   await saveConfig({ ...config, permission: "all", defaultProtocol: "Mac" })
   await until(() => ctx.config.permission === "all")
   assert.equal(ctx.config.defaultProtocol, "Mac")
@@ -170,8 +170,10 @@ test("保存 YAML 自动更新权限和默认协议，保留已有 QQ、群消�
   assert.equal(runtime.adapter.active, true)
   assert.deepEqual(bot.adapter, [runtime.adapter])
   assert.equal(bot[123456], account)
-  assert.deepEqual(runtime.adapter.connectionCache.get("instance"), {
-    id: "connection", revision: 3, fingerprint: "hash",
+  assert.deepEqual(runtime.adapter.connectionCache.get("global"), {
+    id: "connection",
+    revision: 3,
+    fingerprint: "hash",
   })
   await runtime.adapter.login({ messageKey: "receipt", key: "duplicate" }, () => assert.fail())
   assert.equal(runtime.adapter.pending.size, 0)
@@ -244,7 +246,7 @@ test("配置不变时跳过重载，禁用后可重新启用，切换管理服�
   const previous = runtime.adapter
   assert.equal(await runtime.update({ ...config }), false)
   assert.equal(runtime.adapter, previous)
-  runtime.adapter.connectionCache.set("instance", { revision: 1 })
+  runtime.adapter.connectionCache.set("global", { revision: 1 })
   runtime.adapter.loginMessages.set("receipt", Date.now() + 100000)
   bot[123456] = { ws: { readyState: 1 } }
   await runtime.update({ ...config, enabled: false })

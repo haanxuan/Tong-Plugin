@@ -23,11 +23,11 @@ oneBot:
   accessToken: ""
 ```
 
-修改 OneBot 地址、令牌等连接参数时，对应连接会重新建立
+修改 OneBot 地址、令牌等连接参数时，全局连接会重新建立
 
-`oneBot.url` 留空会自动使用云崽的 `/OneBotv11` 入口，多账号共用同一地址
+Tong.Bot 全部 QQ 账号共用一条全局反向 WebSocket 配置（`instanceId: "*"`），并由 Tong.Bot 自动应用到现有及后续账号
 
-跨机器或容器部署时，填写 Tong.Bot 能访问到的 WS 地址，`accessToken` 需与崽的服务鉴权一致
+`oneBot.url` 留空会自动使用云崽的 `/OneBotv11` 入口。跨机器或容器部署时，填写 Tong.Bot 能访问到的 WS 地址，`accessToken` 需与崽的服务鉴权一致
 
 ## 使用
 
@@ -50,4 +50,5 @@ oneBot:
 
 ## 测试
 
-在已安装依赖的 TRSS-Yunzai 根目录运行 `pnpm --dir plugins/Tong-Plugin test`，或进入插件目录运行 `pnpm test`。测试使用临时配置和模拟服务，不需要管理账号或实际扫码。
+在已安装依赖的 TRSS-Yunzai 根目录运行 `pnpm --dir plugins/Tong-Plugin test`，或进入插件目录运行 `pnpm test`  
+测试使用临时配置和模拟服务，不需要管理账号或实际扫码

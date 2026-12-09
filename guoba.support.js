@@ -58,7 +58,7 @@ export function supportGuoba() {
           label: "接入实例 ID",
           component: "GTags",
           componentProps: { allowAdd: true, allowDel: true },
-          bottomHelpMessage: "留空接入服务内全部在线账号。填写后仅允许这些实例",
+          bottomHelpMessage: "留空时插件指令可管理全部账号；填写后只限制插件指令操作范围，不限制 Tong.Bot 全局 WS。",
         },
         {
           field: "loginTimeoutSeconds",
@@ -68,10 +68,10 @@ export function supportGuoba() {
         },
         {
           field: "oneBot.url",
-          label: "OneBot 反向 WS 地址",
+          label: "全局 OneBot 反向 WS 地址",
           component: "Input",
           bottomHelpMessage:
-            "留空自动使用 Yunzai server.url 对应的 /OneBotv11 地址；跨机器或容器需填写 Tong.Bot 能访问的地址",
+            "Tong.Bot 使用一条全局配置自动适配全部账号；留空自动使用 Yunzai server.url 对应的 /OneBotv11 地址，跨机器或容器需填写 Tong.Bot 可访问的地址",
         },
         {
           field: "oneBot.accessToken",
@@ -84,7 +84,7 @@ export function supportGuoba() {
           field: "oneBot.name",
           label: "OneBot 连接名",
           component: "Input",
-          bottomHelpMessage: "默认 Yunzai-Tong；插件仅维护同账号下此名称的反向 WS 连接"
+          bottomHelpMessage: "默认 Yunzai-Tong；插件仅维护 Tong.Bot 的同名全局反向 WS 连接",
         },
       ],
       async getConfigData() {

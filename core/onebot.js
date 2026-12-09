@@ -73,6 +73,14 @@ export function sameConnection(row, body, cached) {
   )
 }
 
-export function nodeConnected(connection) {
-  return connection?.status?.connected === true || connection?.status?.state === "connected"
+export function connectionStatus(connection, instanceId) {
+  const accounts = connection?.status?.accounts
+  if (instanceId && Array.isArray(accounts))
+    return accounts.find(account => account.instanceId === instanceId)
+  return connection?.status
+}
+
+export function nodeConnected(connection, instanceId) {
+  const status = connectionStatus(connection, instanceId)
+  return status?.connected === true || status?.state === "connected"
 }

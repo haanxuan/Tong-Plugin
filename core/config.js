@@ -21,10 +21,10 @@ export const defaults = {
   loginTimeoutSeconds: 180,
   pollIntervalMs: 2000,
   ignoreSelf: true,
-  // 空列表接入管理服务内全部在线账号；填写实例 ID 后仅接入所选实例。
+  // 留空可管理全部账号；填写实例 ID 仅限制插件指令操作范围，不限制全局 WS。
   instanceIds: [],
   oneBot: {
-    // 留空时根据 Yunzai server.url 自动生成 /OneBotv11 地址。
+    // Tong.Bot 全部 QQ 账号共用这一条全局反向 WS 配置。
     url: "",
     accessToken: "",
     name: "Yunzai-Tong",

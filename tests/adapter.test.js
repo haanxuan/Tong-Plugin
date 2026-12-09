@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import TongApi from "../core/api.js"
 import { defaults, profiles, validateConfig, resolveProtocol } from "../core/config.js"
 import { ctx } from "../core/context.js"
-import { connectionSettings, nodeConnected } from "../core/onebot.js"
+import { connectionSettings, connectionStatus, nodeConnected } from "../core/onebot.js"
 import TongAdapter, { loginInstanceName } from "../adapter/index.js"
 import { loginRequest } from "../core/login.js"
 import TongRuntime from "../core/runtime.js"
@@ -65,6 +65,7 @@ async function fixture(t, overrides = {}) {
     conflict: false,
     timeout: false,
     deletes: 0,
+    connectionDeletes: 0,
     deleteFailure: false,
     startError: "",
     qrError: "QR_CANCELLED",
@@ -148,13 +149,22 @@ async function fixture(t, overrides = {}) {
       if (path === "/onebot/connections" && req.method === "POST") {
         assert.equal(body.kind, "reverse_ws")
         assert.equal(body.revision, undefined)
+        assert.equal(body.instanceId, "*")
         const { accessToken, ...fields } = body
         const row = {
           ...fields,
           id: `connection-${state.connections.length + 1}`,
           revision: 1,
           hasAccessToken: Boolean(accessToken),
-          status: { state: state.connected ? "connected" : "connecting" },
+          status: {
+            state: state.connected ? "connected" : "connecting",
+            connected: state.connected,
+            accounts: state.instances.map(row => ({
+              instanceId: row.id,
+              state: state.connected ? "connected" : "connecting",
+              connected: state.connected,
+            })),
+          },
         }
         state.connections.push(row)
         state.onConnection(row)
@@ -178,7 +188,15 @@ async function fixture(t, overrides = {}) {
         state.onConnection(row)
         return json(row)
       }
-      if (path.startsWith("/debug/")) throw new Error("禁止使用管理调试接口收发消息")
+      if (path.startsWith("/onebot/connections/") && req.method === "DELETE") {
+        const row = state.connections.find(row => path.endsWith(`/${row.id}`))
+        if (!row) return json({ error: { code: "ONEBOT_CONNECTION_NOT_FOUND" } }, 404)
+        if (body.revision !== row.revision)
+          return json({ error: { code: "ONEBOT_REVISION_CONFLICT" } }, 409)
+        state.connections = state.connections.filter(item => item.id !== row.id)
+        state.connectionDeletes++
+        return json({ ok: true })
+      }
       return json({ error: { code: "NOT_FOUND" } }, 404)
     } catch (err) {
       res.writeHead(500)
@@ -204,8 +222,9 @@ async function fixture(t, overrides = {}) {
   adapter.runSync = async () => {}
   adapter.load()
   state.onConnection = connection => {
-    const row = state.instances.find(row => row.id === connection.instanceId)
-    if (row && state.connected) bot[row.uin] = registeredBot(row.uin)
+    if (connection.instanceId === "*" && state.connected)
+      for (const row of state.instances)
+        if (row.uin) bot[row.uin] = registeredBot(row.uin)
   }
   t.after(async () => {
     await adapter.close()
@@ -250,6 +269,23 @@ test("反向 WS 自动地址、路径前缀、HTTPS 和 Bearer 鉴权", () => {
   )
 })
 
+test("全局连接状态按实例分别判断", () => {
+  const connection = {
+    status: {
+      state: "partial",
+      connected: true,
+      accounts: [
+        { instanceId: "connected", state: "connected" },
+        { instanceId: "failed", state: "error", error: "连接失败" },
+      ],
+    },
+  }
+  assert.equal(connectionStatus(connection, "failed").state, "error")
+  assert.equal(nodeConnected(connection, "connected"), true)
+  assert.equal(nodeConnected(connection, "failed"), false)
+  assert.equal(connectionStatus(connection, "pending"), undefined)
+  assert.equal(nodeConnected(connection, "pending"), false)
+})
 test("管理认证复用，失效后只重新登录一次", async t => {
   const { api, state } = await fixture(t)
   await Promise.all([api.instances(), api.connections()])
@@ -271,7 +307,7 @@ test("二维码兼容 202/PNG/204 与取消错误", async t => {
   await assert.rejects(api.qr("id"), { code: "QR_CANCELLED" })
 })
 
-test("多账号分别配置反向 WS，共用一个入口且不注册自有消息机器人", async t => {
+test("多账号共用一条全局反向 WS，且不注册自有消息机器人", async t => {
   const { state, adapter, bot } = await fixture(t)
   state.instances.push(
     instance(),
@@ -279,10 +315,11 @@ test("多账号分别配置反向 WS，共用一个入口且不注册自有消�
     instance({ id: "pending", uin: 0, online: false }),
   )
   await adapter.syncAccounts()
-  assert.equal(state.connections.length, 2)
-  assert.equal(new Set(state.connections.map(row => row.url)).size, 1)
+  assert.equal(state.connections.length, 1)
+  assert.equal(state.connections[0].instanceId, "*")
   assert.equal(state.connections[0].reportSelfMessage, false)
-  assert.ok(state.connections.every(row => row.kind === "reverse_ws" && row.enabled))
+  assert.equal(state.connections[0].kind, "reverse_ws")
+  assert.equal(state.connections[0].enabled, true)
   assert.equal(bot.events.length, 0)
   assert.deepEqual(bot.uin, [])
   assert.equal(
@@ -291,6 +328,28 @@ test("多账号分别配置反向 WS，共用一个入口且不注册自有消�
   )
 })
 
+test("升级时将旧实例级连接迁移到全局配置并清理同名重复项", async t => {
+  const { state, adapter } = await fixture(t)
+  const rows = [instance({ id: "legacy-1" }), instance({ id: "legacy-2", uin: 654321 })]
+  state.instances.push(...rows)
+  const { accessToken, ...settings } = adapter.settings
+  state.connections.push(
+    ...rows.map((row, index) => ({
+      ...settings,
+      instanceId: row.id,
+      id: `legacy-connection-${index + 1}`,
+      revision: 1,
+      hasAccessToken: Boolean(accessToken),
+      status: { state: "connected" },
+    })),
+  )
+  await adapter.syncAccounts()
+  assert.equal(state.connections.length, 1)
+  assert.equal(state.connections[0].id, "legacy-connection-1")
+  assert.equal(state.connections[0].instanceId, "*")
+  assert.equal(state.updates, 1)
+  assert.equal(state.connectionDeletes, 1)
+})
 test("重复及并发同步不重复创建或更新连接", async t => {
   const { state, adapter } = await fixture(t)
   const row = instance()
@@ -305,7 +364,7 @@ test("重复及并发同步不重复创建或更新连接", async t => {
   assert.equal(state.updates, 0)
 })
 
-test("新账号登录仅创建自己的连接，保留历史账号的配置与 WS", async t => {
+test("新账号加入时复用全局连接，保留历史账号的 WS", async t => {
   const { state, adapter, bot } = await fixture(t, {
     oneBot: { accessToken: "token-1", connectTimeoutSeconds: 1 },
   })
@@ -315,24 +374,34 @@ test("新账号登录仅创建自己的连接，保留历史账号的配置与 W
   )
   await adapter.syncAccounts()
   const saved = structuredClone(state.connections)
+  delete saved[0].status
   const sockets = state.instances.map(row => bot[row.uin].ws)
   state.requests.length = 0
   await adapter.login({ key: "new-account" }, message => {
     if (Array.isArray(message)) {
-      Object.assign(state.instances.at(-1), { online: true, uin: 789012, state: "online" })
+      const row = state.instances.at(-1)
+      Object.assign(row, { online: true, uin: 789012, state: "online" })
+      bot[row.uin] = registeredBot(row.uin)
+      state.connections[0].status.accounts.push({
+        instanceId: row.id,
+        state: "connected",
+        connected: true,
+      })
     }
   })
   await adapter.syncAccounts()
-  assert.equal(state.connections.length, 3)
-  assert.deepEqual(state.connections.slice(0, 2), saved)
+  assert.equal(state.connections.length, 1)
+  const current = structuredClone(state.connections)
+  delete current[0].status
+  assert.deepEqual(current, saved)
   assert.equal(bot[123456].ws, sockets[0])
   assert.equal(bot[654321].ws, sockets[1])
   assert.equal(state.updates, 0)
   assert.deepEqual(
     state.requests
       .filter(row => row.path.startsWith("/onebot/connections") && row.method !== "GET")
-      .map(row => ({ method: row.method, instanceId: row.body.instanceId })),
-    [{ method: "POST", instanceId: state.instances.at(-1).id }],
+      .map(row => row.method),
+    [],
   )
 })
 
@@ -368,13 +437,13 @@ test("保留用户已有的其他反向 WS 连接", async t => {
   state.instances.push(row)
   const own = {
     id: "manual",
-    instanceId: row.id,
+    instanceId: "*",
     name: "OtherApp",
     kind: "reverse_ws",
     url: "ws://other.test/",
   }
   state.connections.push(own)
-  await assert.rejects(adapter.ensureConnection(row), /已有其他反向 WS/)
+  await assert.rejects(adapter.ensureConnection(row), /已有其他全局反向 WS/)
   assert.deepEqual(state.connections, [own])
 })
 

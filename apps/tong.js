@@ -1,4 +1,5 @@
 import { ctx } from "../core/context.js"
+import { connectionStatus } from "../core/onebot.js"
 import { defaults, loadConfig } from "../core/config.js"
 import TongRuntime from "../core/runtime.js"
 import { loginRequest } from "../core/login.js"
@@ -114,19 +115,20 @@ export class TongCommand extends plugin {
       const messages = rows.map(row => {
         const connection = connections.find(
           item =>
-            item.instanceId === row.id &&
+            item.instanceId === "*" &&
             item.name.toLowerCase() === adapter.settings.name.toLowerCase(),
         )
+        const status = connectionStatus(connection, row.id)
         return [
           row.nickname || row.displayName,
           row.uin ? `QQ：${row.uin}` : "尚未绑定QQ",
           `协议：${row.profile}`,
           `QQ状态：${row.online ? "在线" : row.state}；实例：${row.id}`,
-          `OneBot：${connection ? connection.status?.state || "等待连接" : "尚未配置"}`,
+          `OneBot：${status ? status.state || "等待连接" : connection ? "等待连接" : "尚未配置"}`,
           ...(row.error ? [`登录错误：${row.error}`] : []),
-          ...(connection?.status?.error ? [`连接错误：${connection.status.error}`] : []),
-          ...(adapter.syncErrors.get(row.id)
-            ? [`配置错误：${adapter.syncErrors.get(row.id)}`]
+          ...(status?.error ? [`连接错误：${status.error}`] : []),
+          ...(adapter.syncErrors.get("global")
+            ? [`配置错误：${adapter.syncErrors.get("global")}`]
             : []),
         ].join("\n")
       })
