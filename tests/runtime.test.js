@@ -227,7 +227,9 @@ test("等待当前任务结束再应用最新配置，等待中的命令不能�
   const replies = []
   command.e = { isMaster: false }
   command.reply = async message => replies.push(message)
-  const waiting = command.execute(() => { executed = true })
+  const waiting = command.execute(() => {
+    executed = true
+  })
   assert.equal(ctx.config.permission, "all")
   assert.equal(runtime.adapter, previous)
   finish.resolve()
@@ -269,7 +271,9 @@ test("卸载会取消等待中的配置切换并停止文件监听，不重新�
   const started = deferred()
   const current = runtime.run(async adapter => {
     started.resolve()
-    await new Promise(resolve => adapter.controller.signal.addEventListener("abort", resolve, { once: true }))
+    await new Promise(resolve =>
+      adapter.controller.signal.addEventListener("abort", resolve, { once: true }),
+    )
   })
   await started.promise
   const update = runtime.update({ ...config, defaultProtocol: "Mac" })
@@ -295,7 +299,10 @@ test("锅巴保存后自动生效，空密码和令牌保留旧值，校验失�
     error: message => ({ ok: false, message }),
   }
   const panel = supportGuoba().configInfo
-  const result = await panel.setConfigData({ permission: "all", password: "", "oneBot.accessToken": "" }, { Result })
+  const result = await panel.setConfigData(
+    { permission: "all", password: "", "oneBot.accessToken": "" },
+    { Result },
+  )
   assert.equal(result.ok, true)
   assert.equal(result.message, "Tong 配置 已保存")
   await until(() => runtime.adapter.config.permission === "all")
@@ -307,4 +314,69 @@ test("锅巴保存后自动生效，空密码和令牌保留旧值，校验失�
   assert.equal(await fs.readFile(configPath, "utf8"), previous)
   assert.equal((await loadConfig()).permission, "all")
   assert.equal(validateConfig(runtime.adapter.config).permission, "all")
+})
+
+test("原子保存只在完整 YAML 写好后替换，重命名失败保留旧文件并清理临时文件", async t => {
+  await saveConfig({ username: "old" })
+  const rename = fs.rename.bind(fs)
+  const entered = deferred()
+  const release = deferred()
+  let temporary
+  t.mock.method(fs, "rename", async (source, destination) => {
+    temporary = source
+    assert.equal(destination, configPath)
+    assert.notEqual(source, configPath)
+    assert.match(await fs.readFile(source, "utf8"), /username: new/)
+    entered.resolve()
+    await release.promise
+    return rename(source, destination)
+  })
+  const saving = saveConfig({ username: "new" })
+  await entered.promise
+  assert.equal((await loadConfig()).username, "old")
+  release.resolve()
+  await saving
+  assert.equal((await loadConfig()).username, "new")
+  await assert.rejects(fs.access(temporary), { code: "ENOENT" })
+  t.mock.method(fs, "rename", async () => {
+    throw new Error("rename failed")
+  })
+  await assert.rejects(saveConfig({ username: "broken" }), /rename failed/)
+  assert.equal((await loadConfig()).username, "new")
+  assert.deepEqual(
+    (await fs.readdir(path.dirname(configPath))).filter(name => name.endsWith(".tmp")),
+    [],
+  )
+})
+
+test("等待配置应用期间多次保存只追加一次最新刷新，不积压历史任务", async t => {
+  const { watchConfig } = await import("../core/config.js")
+  const file = path.join(directory, "burst.yaml")
+  await fs.writeFile(file, "username: first\n")
+  const release = deferred()
+  const applied = []
+  const errors = []
+  const stop = watchConfig(
+    async config => {
+      applied.push(config.username)
+      if (applied.length === 1) await release.promise
+    },
+    err => errors.push(err),
+    { file, interval: 20, debounceMs: 5 },
+  )
+  t.after(() => {
+    release.resolve()
+    stop()
+  })
+  await until(() => applied.length === 1)
+  for (const name of ["second", "third", "latest"]) {
+    await fs.writeFile(file, `username: ${name}\n`)
+    await delay(80)
+  }
+  assert.deepEqual(applied, ["first"])
+  release.resolve()
+  await until(() => applied.at(-1) === "latest")
+  await delay(100)
+  assert.deepEqual(applied, ["first", "latest"])
+  assert.deepEqual(errors, [])
 })

@@ -6,7 +6,6 @@ import {
   connectionSettings,
   connectionFingerprint,
   sameConnection,
-  nodeConnected,
   connectionStatus,
 } from "../core/onebot.js"
 
@@ -43,7 +42,7 @@ export default class TongAdapter {
   }
 
   load() {
-    if (this.active || !this.config.enabled) return
+    if (this.active || this.closing || !this.config.enabled) return
     this.settings = connectionSettings(this.config, this.server)
     this.api = new TongApi(this.config)
     this.controller = new AbortController()
@@ -56,13 +55,20 @@ export default class TongAdapter {
 
   async runSync() {
     const signal = this.controller.signal
+    let failures = 0
     while (!signal.aborted) {
       let wait = this.config.syncIntervalMs
       try {
         await this.syncAccounts()
+        failures = 0
+        this.syncErrors.delete("service")
       } catch (err) {
-        if (!signal.aborted) this.log("warn", `OneBot 配置同步失败：${err.message}`)
-        wait = this.config.reconnectIntervalMs
+        if (signal.aborted) break
+        if (this.syncErrors.get("service") !== err.message)
+          this.log("warn", `OneBot 配置同步失败：${err.message}`)
+        this.syncErrors.set("service", err.message)
+        const maximum = Math.max(this.config.syncIntervalMs, this.config.reconnectIntervalMs)
+        wait = Math.min(this.config.reconnectIntervalMs * 2 ** Math.min(failures++, 20), maximum)
       }
       await delay(wait, undefined, { signal }).catch(() => {})
     }
@@ -139,7 +145,11 @@ export default class TongAdapter {
       const result = unchanged
         ? target
         : target
-          ? await this.api.updateConnection(target.id, { ...body, revision: target.revision }, signal)
+          ? await this.api.updateConnection(
+              target.id,
+              { ...body, revision: target.revision },
+              signal,
+            )
           : await this.api.createConnection(body, signal)
       this.connectionCache.set("global", {
         id: result.id,
@@ -172,27 +182,39 @@ export default class TongAdapter {
   }
 
   async waitForOneBot(row, connection) {
-    const signal = this.controller.signal
+    const timeout = AbortSignal.timeout(this.config.oneBot.connectTimeoutSeconds * 1000)
+    const signal = AbortSignal.any([this.controller.signal, timeout])
     const deadline = Date.now() + this.config.oneBot.connectTimeoutSeconds * 1000
     let status = connectionStatus(connection, row.id)
-    while (Date.now() < deadline) {
-      signal.throwIfAborted()
-      const bot = this.host[row.uin]
-      if (
-        nodeConnected(connection, row.id) &&
-        bot?.adapter?.name === "OneBotv11" &&
-        bot.ws?.readyState === 1 &&
-        String(bot.info?.user_id) === String(row.uin)
-      )
-        return connection
-      if (status?.state === "error")
-        throw new Error(
-          `QQ 已登录，但 OneBot 连接失败：${status.error || "请检查目标地址与令牌"}`,
+    try {
+      while (Date.now() < deadline) {
+        signal.throwIfAborted()
+        const bot = this.host[row.uin]
+        if (
+          (status?.connected === true || status?.state === "connected") &&
+          bot?.adapter?.name === "OneBotv11" &&
+          bot.ws?.readyState === 1 &&
+          String(bot.info?.user_id) === String(row.uin)
         )
-      await delay(this.config.pollIntervalMs, undefined, { signal })
-      connection = (await this.api.connections({ signal })).find(item => item.id === connection.id)
-      if (!connection) throw new Error("QQ 已登录，但 OneBot 连接配置已被删除")
-      status = connectionStatus(connection, row.id)
+          return connection
+        if (status?.state === "error")
+          throw new Error(
+            `QQ 已登录，但 OneBot 连接失败：${status.error || "请检查目标地址与令牌"}`,
+          )
+        await delay(
+          Math.min(this.config.pollIntervalMs, Math.max(0, deadline - Date.now())),
+          undefined,
+          { signal },
+        )
+        if (Date.now() >= deadline) break
+        connection = (await this.api.connections({ signal })).find(
+          item => item.id === connection.id,
+        )
+        if (!connection) throw new Error("QQ 已登录，但 OneBot 连接配置已被删除")
+        status = connectionStatus(connection, row.id)
+      }
+    } catch (err) {
+      if (!timeout.aborted || this.controller.signal.aborted) throw err
     }
     throw new Error(
       "QQ 已登录，OneBot 配置已保存，但尚未确认 Yunzai 接入；请检查云崽是否已重启、OneBotv11 入口及连接地址，可用 #Tong状态 查看",
@@ -223,7 +245,8 @@ export default class TongAdapter {
   }
 
   async loginFlow({ target, protocol, requesterId, requestedAt }, send) {
-    const signal = this.controller.signal
+    let signal = this.controller.signal
+    let timeout
     const rows = await this.api.instances({ signal })
     let row = target ? rows.find(row => row.id === target || String(row.uin) === target) : undefined
     if (target && !row) throw new Error("未找到对应账号，请查看 #Tong账号")
@@ -250,6 +273,8 @@ export default class TongAdapter {
     try {
       if (!row.online && !row.connected) await this.api.command(instanceId, "start", signal)
       const deadline = Date.now() + this.config.loginTimeoutSeconds * 1000
+      timeout = AbortSignal.timeout(this.config.loginTimeoutSeconds * 1000)
+      signal = AbortSignal.any([this.controller.signal, timeout])
       let qrHash = ""
       while (Date.now() < deadline) {
         signal.throwIfAborted()
@@ -257,6 +282,7 @@ export default class TongAdapter {
         if (!row) throw new Error("登录实例已被删除")
         if (row.online) {
           qqLoggedIn = true
+          signal = this.controller.signal
           const connection = await this.ensureConnection(row)
           await this.waitForOneBot(row, connection)
           const message = await this.loginSuccessMessage()
@@ -273,11 +299,20 @@ export default class TongAdapter {
             qrHash = hash
           }
         }
-        await delay(this.config.pollIntervalMs, undefined, { signal })
+        await delay(
+          Math.min(this.config.pollIntervalMs, Math.max(0, deadline - Date.now())),
+          undefined,
+          { signal },
+        )
       }
       throw new Error("扫码等待超时")
     } catch (error) {
-      const err = error instanceof Error ? error : new Error(String(error))
+      const err =
+        timeout?.aborted && !qqLoggedIn && !this.controller.signal.aborted
+          ? new Error("扫码等待超时")
+          : error instanceof Error
+            ? error
+            : new Error(String(error))
       if (!previouslyLoggedIn && !qqLoggedIn) {
         try {
           qqLoggedIn = await this.cleanupFailedInstance(instanceId)
@@ -321,21 +356,33 @@ export default class TongAdapter {
     return false
   }
 
-  async close() {
+  close() {
     const index = this.host.adapter.indexOf(this)
     if (index >= 0) this.host.adapter.splice(index, 1)
-    if (!this.active) return
+    if (this.closing) return this.closing
+    if (!this.active) return Promise.resolve()
     this.active = false
     this.controller.abort()
     this.host.off("exit", this.exitHandler)
-    await Promise.allSettled([
-      this.syncTask,
-      this.syncPromise,
-      ...this.pending.values(),
-      ...this.connectionTasks.values(),
-    ])
-    this.api.close()
-    this.loginMessages.clear()
-    // 持久化 OneBot 连接与 QQ 票据由 Tong.Bot 管理，卸载登录插件不停止消息通道。
+    this.closing = (async () => {
+      try {
+        await Promise.allSettled([
+          this.syncTask,
+          this.syncPromise,
+          ...this.pending.values(),
+          ...this.connectionTasks.values(),
+        ])
+      } finally {
+        this.api.close()
+        this.loginMessages.clear()
+        this.instanceLocks.clear()
+        this.connectionTasks.clear()
+        this.syncErrors.clear()
+      }
+      // 持久化 OneBot 连接与 QQ 票据由 Tong.Bot 管理，卸载不停止消息通道。
+    })().finally(() => {
+      this.closing = null
+    })
+    return this.closing
   }
 }

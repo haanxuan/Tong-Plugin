@@ -73,6 +73,17 @@ export function sameConnection(row, body, cached) {
   )
 }
 
+// 每份响应只建一次索引；不持有跨请求缓存，保持实时状态及缺失账号语义。
+export function connectionStatusIndex(connection) {
+  const accounts = connection?.status?.accounts
+  const index = new Map()
+  if (Array.isArray(accounts))
+    for (const account of accounts)
+      if (!index.has(account.instanceId)) index.set(account.instanceId, account)
+  return instanceId =>
+    instanceId && Array.isArray(accounts) ? index.get(instanceId) : connection?.status
+}
+
 export function connectionStatus(connection, instanceId) {
   const accounts = connection?.status?.accounts
   if (instanceId && Array.isArray(accounts))

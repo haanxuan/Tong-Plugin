@@ -224,8 +224,7 @@ async function fixture(t, overrides = {}) {
   adapter.load()
   state.onConnection = connection => {
     if (connection.instanceId === "*" && state.connected)
-      for (const row of state.instances)
-        if (row.uin) bot[row.uin] = registeredBot(row.uin)
+      for (const row of state.instances) if (row.uin) bot[row.uin] = registeredBot(row.uin)
   }
   t.after(async () => {
     await adapter.close()
@@ -236,14 +235,8 @@ async function fixture(t, overrides = {}) {
 }
 
 test("Tong.Bot 登录及运行状态码显示中文，并保留未知码诊断信息", () => {
-  assert.equal(
-    translateStatus("QR_EXPIRED"),
-    "二维码已过期，请重新发送登录命令获取新二维码。",
-  )
-  assert.equal(
-    translateStatus({ code: "QR_CANCELLED", message: "QR_CANCELLED" }),
-    "扫码登录已取消，请重新发送登录命令。",
-  )
+  assert.equal(translateStatus("QR_EXPIRED"), "二维码已过期")
+  assert.equal(translateStatus({ code: "QR_CANCELLED", message: "QR_CANCELLED" }), "扫码登录已取消")
   assert.match(translateStatus("登录失败：LOGIN_ACCOUNT_MISMATCH"), /QQ 与目标账号不一致/)
   assert.match(translateStatus("NEW_LOGIN_ERROR"), /未知错误码.*NEW_LOGIN_ERROR/)
   assert.equal(translateStatus("签名服务暂时不可用"), "签名服务暂时不可用")
@@ -383,10 +376,7 @@ test("新账号加入时复用全局连接，保留历史账号的 WS", async t 
   const { state, adapter, bot } = await fixture(t, {
     oneBot: { accessToken: "token-1", connectTimeoutSeconds: 1 },
   })
-  state.instances.push(
-    instance({ id: "history-1" }),
-    instance({ id: "history-2", uin: 654321 }),
-  )
+  state.instances.push(instance({ id: "history-1" }), instance({ id: "history-2", uin: 654321 }))
   await adapter.syncAccounts()
   const saved = structuredClone(state.connections)
   delete saved[0].status
@@ -865,11 +855,12 @@ test("登录失败仅引用回复简短错误，支持从 sender 获取触发者
   ctx.adapter = adapter
   try {
     await command.Login()
-    assert.deepEqual(replies, [{
-      message:
-        "登录失败：QQ 返回了当前暂不支持的扫码验证信息，请重新获取二维码；如持续出现，请更新 Tong.Bot 或查看状态。",
-      quote: true,
-    }])
+    assert.deepEqual(replies, [
+      {
+        message: "登录失败：QQ 返回了当前暂不支持的扫码验证信息",
+        quote: true,
+      },
+    ])
     assert.equal(state.instances.length, 0)
     assert.equal(state.deletes, 1)
     const created = state.requests.find(row => row.path === "/instances" && row.method === "POST")
@@ -1001,8 +992,8 @@ test("登录快速失败后仍忽略原消息的其他 Bot 副本，新发送的
   assert.deepEqual(
     replies.map(reply => reply.message),
     [
-      "登录失败：QQ 返回了当前暂不支持的扫码验证信息，请重新获取二维码；如持续出现，请更新 Tong.Bot 或查看状态。",
-      "登录失败：QQ 返回了当前暂不支持的扫码验证信息，请重新获取二维码；如持续出现，请更新 Tong.Bot 或查看状态。",
+      "登录失败：QQ 返回了当前暂不支持的扫码验证信息",
+      "登录失败：QQ 返回了当前暂不支持的扫码验证信息",
     ],
   )
 })
@@ -1174,4 +1165,55 @@ test("扫码期间配置更新等待成功后应用，保留当前协议与成�
   assert.equal(runtime.adapter.config.defaultProtocol, "Mac")
   assert.equal(state.deletes, 0)
   assert.equal(state.connections.length, 1)
+})
+
+test("100 个并发实例读取只发送一次 HTTP GET，下一轮仍读取新状态", async t => {
+  const { api, state, adapter } = await fixture(t)
+  const signal = adapter.controller.signal
+  await Promise.all(Array.from({ length: 100 }, () => api.instances({ signal })))
+  assert.equal(state.requests.filter(row => row.path === "/instances").length, 1)
+  state.instances.push(instance())
+  assert.equal((await api.instances({ signal })).length, 1)
+  assert.equal(state.requests.filter(row => row.path === "/instances").length, 2)
+  assert.equal(api.reads.size, 0)
+})
+
+test("状态命令并行读取两个端点，批量索引保留每个账号的独立状态", async t => {
+  const { state, adapter } = await fixture(t)
+  state.instances.push(instance(), instance({ id: "second", uin: 654321 }))
+  await adapter.syncAccounts()
+  state.connections[0].status.accounts[1] = {
+    instanceId: "second",
+    state: "error",
+    error: "ws failed",
+  }
+  const instances = adapter.api.instances.bind(adapter.api)
+  const connections = adapter.api.connections.bind(adapter.api)
+  let started = 0
+  let release
+  const gate = new Promise(resolve => {
+    release = resolve
+  })
+  for (const [name, original] of [
+    ["instances", instances],
+    ["connections", connections],
+  ])
+    t.mock.method(adapter.api, name, async options => {
+      if (++started === 2) release()
+      await gate
+      return original(options)
+    })
+  const { TongCommand } = await import("../apps/tong.js")
+  const command = new TongCommand()
+  const replies = []
+  command.reply = async message => replies.push(message)
+  ctx.adapter = adapter
+  t.after(() => {
+    ctx.adapter = null
+  })
+  await command.List()
+  assert.equal(started, 2)
+  assert.equal(replies.length, 1)
+  assert.match(replies[0], /QQ：123456[\s\S]*OneBot：connected/)
+  assert.match(replies[0], /QQ：654321[\s\S]*OneBot：error[\s\S]*ws failed/)
 })

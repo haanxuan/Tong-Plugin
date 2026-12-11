@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { watchFile, unwatchFile } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
@@ -165,19 +166,30 @@ export function watchConfig(
 ) {
   let closed = false,
     timer,
-    task = Promise.resolve()
+    running = false,
+    dirty = false
+  const drain = async () => {
+    if (running || closed) return
+    running = true
+    try {
+      while (dirty && !closed) {
+        dirty = false
+        try {
+          const config = await readConfig(file)
+          if (!closed) await onChange(config)
+        } catch (err) {
+          if (!closed) onError(err)
+        }
+      }
+    } finally {
+      running = false
+    }
+  }
   const changed = () => {
     clearTimeout(timer)
     timer = setTimeout(() => {
-      task = task
-        .then(async () => {
-          if (closed) return
-          const config = await readConfig(file)
-          if (!closed) await onChange(config)
-        })
-        .catch(err => {
-          if (!closed) onError(err)
-        })
+      dirty = true
+      void drain()
     }, debounceMs)
     timer.unref()
   }
@@ -194,10 +206,16 @@ export function watchConfig(
 export async function saveConfig(input) {
   const config = validateConfig(input)
   await fs.mkdir(path.dirname(configPath), { recursive: true })
-  await fs.writeFile(
-    configPath,
-    `# Tong.Bot 管理 API；保存后自动生效\n${YAML.stringify(config)}`,
-    { mode: 0o600 },
-  )
+  const temporary = `${configPath}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(
+      temporary,
+      `# Tong.Bot 管理 API；保存后自动生效\n${YAML.stringify(config)}`,
+      { mode: 0o600, flag: "wx" },
+    )
+    await fs.rename(temporary, configPath)
+  } finally {
+    await fs.rm(temporary, { force: true })
+  }
   return config
 }

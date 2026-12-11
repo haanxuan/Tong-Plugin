@@ -1,6 +1,6 @@
 import { ctx } from "../core/context.js"
 import { translateStatus } from "../core/errors.js"
-import { connectionStatus } from "../core/onebot.js"
+import { connectionStatusIndex } from "../core/onebot.js"
 import { defaults, loadConfig } from "../core/config.js"
 import TongRuntime from "../core/runtime.js"
 import { loginRequest } from "../core/login.js"
@@ -103,23 +103,25 @@ export class TongCommand extends plugin {
         else if (!target) target = arg
         else throw new Error("格式：#QQ登录 [QQ号/实例ID] [Linux/Mac]")
       }
-      await adapter.login({ target, protocol, ...request }, message =>
-        this.reply(message, true),
-      )
+      await adapter.login({ target, protocol, ...request }, message => this.reply(message, true))
     }, "登录失败：")
   }
 
   List() {
     return this.execute(async adapter => {
-      const rows = (await adapter.api.instances()).filter(row => adapter.selected(row))
-      const connections = await adapter.api.connections()
+      const signal = adapter.controller.signal
+      const [instances, connections] = await Promise.all([
+        adapter.api.instances({ signal }),
+        adapter.api.connections({ signal }),
+      ])
+      const rows = instances.filter(row => adapter.selected(row))
+      const name = adapter.settings.name.toLowerCase()
+      const connection = connections.find(
+        item => item.instanceId === "*" && item.name.toLowerCase() === name,
+      )
+      const statusFor = connectionStatusIndex(connection)
       const messages = rows.map(row => {
-        const connection = connections.find(
-          item =>
-            item.instanceId === "*" &&
-            item.name.toLowerCase() === adapter.settings.name.toLowerCase(),
-        )
-        const status = connectionStatus(connection, row.id)
+        const status = statusFor(row.id)
         return [
           row.nickname || row.displayName,
           row.uin ? `QQ：${row.uin}` : "尚未绑定QQ",
@@ -128,8 +130,8 @@ export class TongCommand extends plugin {
           `OneBot：${status ? status.state || "等待连接" : connection ? "等待连接" : "尚未配置"}`,
           ...(row.error ? [`登录错误：${translateStatus(row.error)}`] : []),
           ...(status?.error ? [`连接错误：${translateStatus(status.error)}`] : []),
-          ...(adapter.syncErrors.get("global")
-            ? [`配置错误：${adapter.syncErrors.get("global")}`]
+          ...(adapter.syncErrors.size
+            ? [`配置错误：${adapter.syncErrors.get("global") || adapter.syncErrors.get("service")}`]
             : []),
         ].join("\n")
       })
@@ -146,7 +148,7 @@ export class TongCommand extends plugin {
         .replace(/^#Tong下线/i, "")
         .trim()
       if (!target) throw new Error("格式：#Tong下线 QQ号/实例ID（保留登录票据）")
-      const row = (await adapter.api.instances()).find(
+      const row = (await adapter.api.instances({ signal: adapter.controller.signal })).find(
         row => row.id === target || String(row.uin) === target,
       )
       if (!row || !adapter.selected(row)) throw new Error("未找到可操作的 Tong 实例")

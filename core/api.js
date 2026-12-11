@@ -26,9 +26,11 @@ export default class TongApi {
     this.controller = new AbortController()
     this.loginPromise = null
     this.nextLoginAt = 0
+    this.reads = new Map()
   }
 
   async login() {
+    this.controller.signal.throwIfAborted()
     if (this.loginPromise) return this.loginPromise
     if (Date.now() < this.nextLoginAt)
       throw new Error("Tong 管理认证失败，请检查账号密码；稍后会自动重试")
@@ -40,6 +42,7 @@ export default class TongApi {
         body: { username: this.config.username, password: this.config.password },
       })
       const body = await response.json()
+      this.controller.signal.throwIfAborted()
       const cookies = response.headers.getSetCookie?.() ?? [
         response.headers.get("set-cookie") ?? "",
       ]
@@ -62,6 +65,8 @@ export default class TongApi {
   }
 
   async raw(endpoint, { method = "GET", body, signal, stream = false } = {}) {
+    this.controller.signal.throwIfAborted()
+    signal?.throwIfAborted()
     const headers = {
       Accept: stream ? "text/event-stream" : "application/json",
       Origin: this.origin,
@@ -89,6 +94,8 @@ export default class TongApi {
   }
 
   async request(endpoint, options = {}) {
+    this.controller.signal.throwIfAborted()
+    options.signal?.throwIfAborted()
     if (!this.cookie) await this.login()
     const cookie = this.cookie
     try {
@@ -107,14 +114,44 @@ export default class TongApi {
   }
 
   async json(endpoint, options) {
-    const response = await this.request(endpoint, options)
-    if (response.status === 204) return undefined
-    const text = await response.text()
-    return text ? JSON.parse(text) : undefined
+    const write = !["GET", "HEAD"].includes(options?.method ?? "GET")
+    if (write) this.reads.clear()
+    try {
+      const response = await this.request(endpoint, options)
+      if (response.status === 204) return undefined
+      const text = await response.text()
+      return text ? JSON.parse(text) : undefined
+    } finally {
+      // 写入前后的读快照不能被后续调用复用，即使旧请求尚未结束。
+      if (write) this.reads.clear()
+    }
+  }
+
+  read(endpoint, options = {}) {
+    if (options.signal?.aborted || this.controller.signal.aborted)
+      return this.json(endpoint, options)
+    if (
+      options.body !== undefined ||
+      options.stream ||
+      (options.method !== undefined && options.method !== "GET")
+    )
+      return this.json(endpoint, options)
+    let group = this.reads.get(endpoint)
+    if (!group) this.reads.set(endpoint, (group = new Map()))
+    // 不混用独立任务的取消信号；不缓存完成结果，下一轮始终获取新状态。
+    const key = options.signal
+    if (group.has(key)) return group.get(key)
+    const task = this.json(endpoint, options).finally(() => {
+      if (this.reads.get(endpoint) !== group) return
+      if (group.get(key) === task) group.delete(key)
+      if (!group.size) this.reads.delete(endpoint)
+    })
+    group.set(key, task)
+    return task
   }
 
   instances(options) {
-    return this.json("/instances", options)
+    return this.read("/instances", options)
   }
   instancePath(id, suffix = "") {
     return `/instances/${encodeURIComponent(id)}${suffix}`
@@ -135,12 +172,14 @@ export default class TongApi {
       await response.body?.cancel()
       return null
     }
-    if (!response.headers.get("content-type")?.toLowerCase().startsWith("image/png"))
+    if (!response.headers.get("content-type")?.toLowerCase().startsWith("image/png")) {
+      await response.body?.cancel()
       throw new Error("Tong 二维码响应不是 PNG 图片")
+    }
     return Buffer.from(await response.arrayBuffer())
   }
   connections(options) {
-    return this.json("/onebot/connections", options)
+    return this.read("/onebot/connections", options)
   }
   createConnection(body, signal) {
     return this.json("/onebot/connections", { method: "POST", body, signal })
@@ -164,5 +203,6 @@ export default class TongApi {
     this.controller.abort()
     this.cookie = ""
     this.csrf = ""
+    this.reads.clear()
   }
 }
