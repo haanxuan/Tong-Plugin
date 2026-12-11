@@ -1178,31 +1178,33 @@ test("100 个并发实例读取只发送一次 HTTP GET，下一轮仍读取新�
   assert.equal(api.reads.size, 0)
 })
 
-test("状态命令并行读取两个端点，批量索引保留每个账号的独立状态", async t => {
+test("账号命令只回复 Linux、Mac 与总数量，不查询连接详情", async t => {
   const { state, adapter } = await fixture(t)
-  state.instances.push(instance(), instance({ id: "second", uin: 654321 }))
-  await adapter.syncAccounts()
-  state.connections[0].status.accounts[1] = {
-    instanceId: "second",
-    state: "error",
-    error: "ws failed",
-  }
-  const instances = adapter.api.instances.bind(adapter.api)
-  const connections = adapter.api.connections.bind(adapter.api)
-  let started = 0
-  let release
-  const gate = new Promise(resolve => {
-    release = resolve
+  state.instances.push(
+    instance(),
+    instance({ id: "second", uin: 654321, online: false }),
+    instance({ id: "mac", uin: 789012, profile: profiles.Mac }),
+  )
+  const connections = t.mock.method(adapter.api, "connections", async () => {
+    throw new Error("不应读取连接详情")
   })
-  for (const [name, original] of [
-    ["instances", instances],
-    ["connections", connections],
-  ])
-    t.mock.method(adapter.api, name, async options => {
-      if (++started === 2) release()
-      await gate
-      return original(options)
-    })
+  const { TongCommand } = await import("../apps/tong.js")
+  const command = new TongCommand()
+  const replies = []
+  command.reply = async (message, quote) => replies.push({ message, quote })
+  ctx.adapter = adapter
+  t.after(() => {
+    ctx.adapter = null
+  })
+  await command.List()
+  assert.deepEqual(replies, [{ message: "Linux 2\nMac 1\n共 3", quote: true }])
+  assert.equal(connections.mock.callCount(), 0)
+  assert.equal(state.requests.filter(row => row.path === "/instances").length, 1)
+})
+
+test("账号数量遵循实例白名单", async t => {
+  const { state, adapter } = await fixture(t, { instanceIds: ["allowed-mac"] })
+  state.instances.push(instance(), instance({ id: "allowed-mac", profile: profiles.Mac }))
   const { TongCommand } = await import("../apps/tong.js")
   const command = new TongCommand()
   const replies = []
@@ -1212,8 +1214,19 @@ test("状态命令并行读取两个端点，批量索引保留每个账号的�
     ctx.adapter = null
   })
   await command.List()
-  assert.equal(started, 2)
-  assert.equal(replies.length, 1)
-  assert.match(replies[0], /QQ：123456[\s\S]*OneBot：connected/)
-  assert.match(replies[0], /QQ：654321[\s\S]*OneBot：error[\s\S]*ws failed/)
+  assert.deepEqual(replies, ["Linux 0\nMac 1\n共 1"])
+})
+
+test("没有账号时仍只输出三行零数量", async t => {
+  const { adapter } = await fixture(t)
+  const { TongCommand } = await import("../apps/tong.js")
+  const command = new TongCommand()
+  const replies = []
+  command.reply = async message => replies.push(message)
+  ctx.adapter = adapter
+  t.after(() => {
+    ctx.adapter = null
+  })
+  await command.List()
+  assert.deepEqual(replies, ["Linux 0\nMac 0\n共 0"])
 })

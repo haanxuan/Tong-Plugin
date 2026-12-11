@@ -1,7 +1,6 @@
 import { ctx } from "../core/context.js"
 import { translateStatus } from "../core/errors.js"
-import { connectionStatusIndex } from "../core/onebot.js"
-import { defaults, loadConfig } from "../core/config.js"
+import { defaults, loadConfig, profiles } from "../core/config.js"
 import TongRuntime from "../core/runtime.js"
 import { loginRequest } from "../core/login.js"
 
@@ -109,36 +108,16 @@ export class TongCommand extends plugin {
 
   List() {
     return this.execute(async adapter => {
-      const signal = adapter.controller.signal
-      const [instances, connections] = await Promise.all([
-        adapter.api.instances({ signal }),
-        adapter.api.connections({ signal }),
-      ])
-      const rows = instances.filter(row => adapter.selected(row))
-      const name = adapter.settings.name.toLowerCase()
-      const connection = connections.find(
-        item => item.instanceId === "*" && item.name.toLowerCase() === name,
+      const rows = (await adapter.api.instances({ signal: adapter.controller.signal })).filter(
+        row => adapter.selected(row),
       )
-      const statusFor = connectionStatusIndex(connection)
-      const messages = rows.map(row => {
-        const status = statusFor(row.id)
-        return [
-          row.nickname || row.displayName,
-          row.uin ? `QQ：${row.uin}` : "尚未绑定QQ",
-          `协议：${row.profile}`,
-          `QQ状态：${row.online ? "在线" : row.state}；实例：${row.id}`,
-          `OneBot：${status ? status.state || "等待连接" : connection ? "等待连接" : "尚未配置"}`,
-          ...(row.error ? [`登录错误：${translateStatus(row.error)}`] : []),
-          ...(status?.error ? [`连接错误：${translateStatus(status.error)}`] : []),
-          ...(adapter.syncErrors.size
-            ? [`配置错误：${adapter.syncErrors.get("global") || adapter.syncErrors.get("service")}`]
-            : []),
-        ].join("\n")
-      })
-      await this.reply(
-        messages.length ? messages.join("\n\n") : "Tong.Bot 暂无实例，发送 #QQ登录 开始扫码",
-        true,
-      )
+      let linux = 0,
+        mac = 0
+      for (const row of rows) {
+        if (row.profile === profiles.Linux) linux++
+        else if (row.profile === profiles.Mac) mac++
+      }
+      await this.reply(`Linux ${linux}\nMac ${mac}\n共 ${rows.length}`, true)
     })
   }
 
@@ -166,7 +145,7 @@ export class TongCommand extends plugin {
         "#QQ登录：默认协议新建实例，扫码登录",
         "#QQ登录 Linux / Mac：指定协议扫码",
         "#QQ登录 QQ号/实例ID：恢复已有实例登录",
-        "#Tong账号 / #Tong状态：查看 QQ 和 OneBot 连接状态",
+        "#Tong账号 / #Tong状态：查看 Linux、Mac 和总数量",
         "#Tong下线 QQ号/实例ID：停止连接，保留票据",
       ].join("\n"),
       true,
