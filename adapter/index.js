@@ -10,6 +10,13 @@ import {
   captchaAutoMessage,
 } from "../core/verification.js"
 import {
+  ONEBOT_ADAPTER,
+  isOneBotBot,
+  otherBotAlive,
+  adapterName,
+  clearBotSlot,
+} from "../core/bot-slot.js"
+import {
   connectionSettings,
   connectionFingerprint,
   sameConnection,
@@ -27,7 +34,7 @@ export default class TongAdapter {
   id = "Tong"
   name = "Tong"
   path = "Tong-Plugin"
-  version = "2.1.0"
+  version = "2.2.0"
   active = false
   pending = new Map()
   loginTasks = new Map()
@@ -36,6 +43,8 @@ export default class TongAdapter {
   instanceLocks = new Set()
   verifications = new Map()
   connectionTasks = new Map()
+  botRefs = new Map()
+  restoreCooldown = new Map()
 
   connectionCache = new Map()
   syncErrors = new Map()
@@ -47,6 +56,86 @@ export default class TongAdapter {
     // 自动 Ticket 查询使用全局 fetch；实例属性便于测试替换。
     this.fetch = globalThis.fetch
   }
+
+  // 记录 OneBotv11 连接对象：核心删除共享槽位后，仍可用它恢复注册。
+  rememberBot(uin, bot) {
+    if (!uin || !isOneBotBot(bot)) return
+    const ws = bot.ws
+    if (ws?.readyState === 1) this.botRefs.set(String(uin), ws)
+  }
+
+  captureBots() {
+    for (const uin of Array.isArray(this.host.uin) ? this.host.uin : [])
+      this.rememberBot(uin, this.host[uin])
+  }
+
+  // 其他适配器退出后可能残留 Bot 槽位；登录中或状态不明时不抢占。
+  ensureSlotFree(uin) {
+    const bot = this.host[uin]
+    if (!bot || isOneBotBot(bot)) return
+    if (otherBotAlive(bot, uin) !== false)
+      throw new Error(`QQ ${uin} 已由 ${adapterName(bot) || "其他适配器"} 接入，请先断开原账号`)
+    clearBotSlot(this.host, uin)
+    this.log("warn", `QQ ${uin} 的旧适配器已离线，已释放残留占用`)
+  }
+
+  async guardBots(rows) {
+    if (!this.active || !Array.isArray(rows)) return
+    for (const row of rows) {
+      if (!row?.online || !row.uin || row.transferSuspended || !this.selected(row)) continue
+      const uin = String(row.uin)
+      const bot = this.host[row.uin]
+      if (isOneBotBot(bot)) {
+        this.rememberBot(uin, bot)
+        const registered =
+          bot.ws?.readyState === 1 &&
+          String(bot.info?.user_id) === uin &&
+          this.host.uin?.some?.(id => String(id) === uin)
+        if (registered) continue
+      } else if (bot && otherBotAlive(bot, row.uin) !== false) {
+        // 对方在线、正在登录或无法判断时不释放槽位。
+        continue
+      }
+      if (bot) {
+        clearBotSlot(this.host, row.uin)
+        if (isOneBotBot(bot))
+          this.log("warn", `QQ ${uin} 的 OneBotv11 注册信息不完整，正在尝试恢复`)
+        else this.log("warn", `QQ ${uin} 的旧适配器已离线，已释放残留占用`)
+      }
+      const ws = this.botRefs.get(uin)
+      if (ws?.readyState !== 1) {
+        this.botRefs.delete(uin)
+        continue
+      }
+      await this.restoreBot(uin, ws)
+    }
+  }
+
+  // 复用仍然存活的 WebSocket，重新走 OneBotv11 的注册流程，恢复消息收发。
+  async restoreBot(uin, ws) {
+    const last = this.restoreCooldown.get(uin) || 0
+    if (Date.now() - last < 60000) return
+    const adapter = (this.host.adapter || []).find(
+      item => item?.name === ONEBOT_ADAPTER && typeof item.connect === "function",
+    )
+    if (!adapter) return
+    this.restoreCooldown.set(uin, Date.now())
+    try {
+      await adapter.connect({ self_id: Number(uin), time: Date.now() / 1000 }, ws)
+      const bot = this.host[uin]
+      if (
+        !isOneBotBot(bot) ||
+        bot.ws !== ws ||
+        String(bot.info?.user_id) !== String(uin) ||
+        !this.host.uin?.some?.(id => String(id) === String(uin))
+      )
+        throw new Error("OneBotv11 未完成账号注册")
+      this.log("info", `QQ ${uin} 的 OneBotv11 注册已恢复`)
+    } catch (err) {
+      this.log("warn", `恢复 QQ ${uin} 的 OneBotv11 注册失败：${err.message}`)
+    }
+  }
+
   log(level, message) {
     this.host.makeLog(level, message, "Tong")
   }
@@ -63,6 +152,9 @@ export default class TongAdapter {
     this.exitHandler = () => this.close()
     this.host.on("exit", this.exitHandler)
     this.log("info", `消息通道：Tong.Bot 全局 OneBot 反向 WebSocket；目标 ${this.settings.url}`)
+    this.captureBots()
+    this.connectHandler = data => this.rememberBot(data?.self_id, data?.bot)
+    this.host.on("connect", this.connectHandler)
     this.syncTask = this.runSync()
   }
 
@@ -72,7 +164,8 @@ export default class TongAdapter {
     while (!signal.aborted) {
       let wait = this.config.syncIntervalMs
       try {
-        await this.syncAccounts()
+        const rows = await this.syncAccounts()
+        await this.guardBots(rows)
         failures = 0
         this.syncErrors.delete("service")
       } catch (err) {
@@ -115,13 +208,13 @@ export default class TongAdapter {
   ensureConnection(row) {
     if (row && !this.selected(row)) return Promise.reject(new Error("此实例不在 instanceIds 中"))
     if (row && !row.uin) return Promise.reject(new Error("QQ 尚未绑定，请先扫码登录"))
-    const existingBot = row?.uin && this.host[row.uin]
-    if (existingBot && existingBot.adapter?.name !== "OneBotv11")
-      return Promise.reject(
-        new Error(
-          `QQ ${row.uin} 已由 ${existingBot.adapter?.name || "其他适配器"} 接入，请先停止原适配器中的该账号`,
-        ),
-      )
+    if (row?.uin) {
+      try {
+        this.ensureSlotFree(row.uin)
+      } catch (err) {
+        return Promise.reject(err)
+      }
+    }
     const key = "global"
     if (this.connectionTasks.has(key)) return this.connectionTasks.get(key)
     const task = this.configureConnection().finally(() => this.connectionTasks.delete(key))
@@ -497,8 +590,7 @@ export default class TongAdapter {
     let row =
       matches.find(row => !requestedProfile || row.profile === requestedProfile) ?? matches[0]
     if (target && !row && !passwordLogin) throw new Error("未找到对应账号，请查看 #Tong账号")
-    if (passwordLogin && this.host[uin] && this.host[uin].adapter?.name !== "OneBotv11")
-      throw new Error(`QQ ${uin} 已由其他适配器接入，请先断开原账号`)
+    if (passwordLogin) this.ensureSlotFree(uin)
     const profile = protocol
       ? resolveProtocol(protocol)
       : (row?.profile ?? resolveProtocol(this.config.defaultProtocol))
@@ -514,8 +606,7 @@ export default class TongAdapter {
     }
     if (!this.selected(row)) throw new Error("此实例不在 instanceIds 中")
     if (row.transferSuspended) throw new Error("实例已迁移并挂起，请先在管理台处理恢复")
-    if (row.uin && this.host[row.uin] && this.host[row.uin].adapter?.name !== "OneBotv11")
-      throw new Error(`QQ ${row.uin} 已由其他适配器接入，请先断开原账号`)
+    if (row.uin) this.ensureSlotFree(row.uin)
     const instanceId = row.id
     if (this.instanceLocks.has(instanceId))
       throw new Error("此实例正在登录，请等待当前登录任务结束")
@@ -715,6 +806,7 @@ export default class TongAdapter {
     if (index >= 0) this.host.adapter.splice(index, 1)
     if (this.closing) return this.closing
     if (!this.active) return Promise.resolve()
+    if (this.connectHandler) this.host.off?.("connect", this.connectHandler)
     this.active = false
     this.controller.abort()
     this.host.off("exit", this.exitHandler)
@@ -734,6 +826,7 @@ export default class TongAdapter {
         this.verifications.clear()
         this.loginTasks.clear()
         this.loginResumes.clear()
+        this.restoreCooldown.clear()
         this.connectionTasks.clear()
         this.syncErrors.clear()
       }

@@ -645,7 +645,11 @@ test("卸载只停止登录管理，保留 OneBot 账号与服务端连接", asy
   state.instances.push(instance())
   await adapter.syncAccounts()
   const original = bot[123456]
+  adapter.loginResumes.set("review", Promise.resolve())
+  adapter.restoreCooldown.set("123456", Date.now())
   await adapter.close()
+  assert.equal(adapter.loginResumes.size, 0)
+  assert.equal(adapter.restoreCooldown.size, 0)
   assert.equal(bot[123456], original)
   assert.equal(state.connections.length, 1)
   assert.equal(bot.adapter.length, 0)
@@ -1600,7 +1604,7 @@ test("统一登录指令按冒号分流，兼容紧贴账号、可选协议与�
     await command.Login()
     assert.equal(calls.length, count)
     assert.equal(replies.at(-1).quote, true)
-    assert.match(replies.at(-1).message, /冒号中英文均可/)
+    assert.match(replies.at(-1).message, /格式：#QQ登录 QQ号:密码/)
   }
 })
 
@@ -2001,4 +2005,140 @@ test("取消登录回复引用原命令，失败时同样引用", async t => {
   await command.CancelLogin()
   assert.equal(replies.at(-1).quote, true)
   assert.match(replies.at(-1).message, /没有待处理/)
+})
+
+test("其他适配器掉线残留的槽位会在同步时释放，登录不再被阻塞", async t => {
+  const { adapter, state } = await fixture(t)
+  const row = instance({ online: true })
+  state.instances.push(row)
+  const stale = { adapter: { name: "ICQQ" }, sdk: { isOnline: () => false } }
+  adapter.host[123456] = stale
+  adapter.host.uin.push(123456)
+  await adapter.guardBots([row])
+  assert.notEqual(adapter.host[123456], stale)
+  assert.equal(adapter.host.uin.includes(123456), false)
+})
+
+test("其他适配器正在登录或重连时不释放槽位", async t => {
+  const { adapter, state } = await fixture(t)
+  const row = instance({ online: true })
+  state.instances.push(row)
+  const other = {
+    adapter: { name: "ICQQ", isConnecting: uin => uin === 123456 },
+    sdk: { isOnline: () => false },
+  }
+  adapter.host[123456] = other
+  adapter.host.uin.push(123456)
+  await adapter.guardBots([row])
+  assert.equal(adapter.host[123456], other)
+  assert.equal(adapter.host.uin.includes(123456), true)
+  await assert.rejects(adapter.ensureConnection(row), /ICQQ/)
+})
+test("其他适配器仍在线时保留其槽位，登录给出明确冲突提示", async t => {
+  const { adapter, state } = await fixture(t)
+  state.instances.push(instance())
+  const other = { adapter: { name: "ICQQ" }, sdk: { isOnline: () => true } }
+  adapter.host[123456] = other
+  await adapter.guardBots([state.instances[0]])
+  assert.equal(adapter.host[123456], other)
+  await assert.rejects(adapter.ensureConnection(state.instances[0]), /ICQQ/)
+})
+
+test("槽位被删除后复用原连接恢复 OneBotv11 注册", async t => {
+  const { adapter, state } = await fixture(t)
+  const row = instance({ online: true })
+  state.instances.push(row)
+  const ws = { readyState: 1 }
+  const connects = []
+  adapter.host.adapter.push({
+    name: "OneBotv11",
+    connect: async (data, socket) => {
+      connects.push([data.self_id, socket])
+      adapter.host[data.self_id] = {
+        adapter: { name: "OneBotv11" },
+        ws: socket,
+        info: { user_id: data.self_id },
+      }
+      if (!adapter.host.uin.includes(data.self_id)) adapter.host.uin.push(data.self_id)
+    },
+  })
+  adapter.rememberBot(123456, { adapter: { name: "OneBotv11" }, ws })
+  delete adapter.host[123456]
+  adapter.host.uin.length = 0
+  await adapter.guardBots([row])
+  assert.equal(connects.length, 1)
+  assert.equal(connects[0][0], 123456)
+  assert.equal(connects[0][1], ws)
+  assert.equal(adapter.host[123456].info.user_id, 123456)
+  assert.deepEqual(adapter.host.uin, [123456])
+  // 冷却期内不重复恢复。
+  delete adapter.host[123456]
+  await adapter.guardBots([row])
+  assert.equal(connects.length, 1)
+})
+
+test("OneBot 注册不完整时不报成功，并在冷却后重试", async t => {
+  const { adapter, state } = await fixture(t)
+  const row = instance({ online: true })
+  state.instances.push(row)
+  const ws = { readyState: 1 }
+  const connects = []
+  let includeAccountInfo = false
+  adapter.host.adapter.push({
+    name: "OneBotv11",
+    connect: async (data, socket) => {
+      connects.push(data.self_id)
+      adapter.host[data.self_id] = {
+        adapter: { name: "OneBotv11" },
+        ws: socket,
+        info: includeAccountInfo ? { user_id: data.self_id } : {},
+      }
+      if (!adapter.host.uin.includes(data.self_id)) adapter.host.uin.push(data.self_id)
+    },
+  })
+  adapter.rememberBot(123456, { adapter: { name: "OneBotv11" }, ws })
+  await adapter.guardBots([row])
+  assert.equal(connects.length, 1)
+  assert.equal(
+    adapter.host.logs.some(({ message }) => message.includes("QQ 123456 的 OneBotv11 注册已恢复")),
+    false,
+  )
+  assert.equal(
+    adapter.host.logs.some(({ message }) => message.includes("OneBotv11 未完成账号注册")),
+    true,
+  )
+
+  includeAccountInfo = true
+  adapter.restoreCooldown.set("123456", Date.now() - 60001)
+  await adapter.guardBots([row])
+  assert.deepEqual(connects, [123456, 123456])
+  assert.equal(adapter.host[123456].info.user_id, 123456)
+  assert.equal(
+    adapter.host.logs.some(({ message }) => message.includes("QQ 123456 的 OneBotv11 注册已恢复")),
+    true,
+  )
+})
+
+test("守护只处理在线实例，不接管其他适配器在线账号", async t => {
+  const { adapter } = await fixture(t)
+  const connects = []
+  adapter.host.adapter.push({ name: "OneBotv11", connect: async () => connects.push(1) })
+  await adapter.guardBots([instance({ online: false })])
+  const other = { adapter: { name: "ICQQ" }, sdk: { isOnline: () => true } }
+  adapter.host[123456] = other
+  await adapter.guardBots([instance({ online: true })])
+  assert.equal(connects.length, 0)
+  assert.equal(adapter.host[123456], other)
+})
+
+test("连接事件会记录 OneBotv11 的 WebSocket，供恢复使用", async t => {
+  const { adapter } = await fixture(t)
+  const ws = { readyState: 1 }
+  adapter.host.emit("connect", {
+    self_id: 654321,
+    bot: { adapter: { name: "OneBotv11" }, ws },
+  })
+  assert.equal(adapter.botRefs.get("654321"), ws)
+  adapter.host.emit("connect", { self_id: 123456, bot: { adapter: { name: "ICQQ" } } })
+  assert.equal(adapter.botRefs.has("123456"), false)
 })
