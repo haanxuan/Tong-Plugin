@@ -166,6 +166,23 @@ export default class TongApi {
     if (!["start", "stop", "logout"].includes(command)) throw new Error("Tong 实例操作无效")
     return this.json(this.instancePath(id, `/${command}`), { method: "POST", signal })
   }
+  passwordLogin(id, uin, password, signal) {
+    return this.json(this.instancePath(id, "/password-login"), {
+      method: "POST",
+      body: { uin, password },
+      signal,
+    })
+  }
+  verification(id, signal) {
+    return this.read(this.instancePath(id, "/verification"), { signal })
+  }
+  verify(instanceId, id, answer, signal) {
+    return this.json(this.instancePath(instanceId, "/verification"), {
+      method: "POST",
+      body: { id, answer },
+      signal,
+    })
+  }
   async qr(id, signal) {
     const response = await this.request(this.instancePath(id, "/qr"), { signal })
     if (response.status === 202 || response.status === 204) {

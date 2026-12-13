@@ -32,12 +32,17 @@ export default class TongRuntime {
     if (load) this.adapter.load()
   }
 
-  async run(action) {
-    let queue
-    do {
-      queue = this.queue
-      await queue.catch(() => {})
-    } while (queue !== this.queue)
+  async run(action, { continuation = false } = {}) {
+    // 同会话的继续登录、验证和取消必须能推进正在等待的任务。
+    const continuing =
+      continuation === true ? this.adapter.pending.size : this.adapter.pending.has(continuation)
+    if (!continuing) {
+      let queue
+      do {
+        queue = this.queue
+        await queue.catch(() => {})
+      } while (queue !== this.queue)
+    }
     if (this.closed) throw new DOMException("Tong 插件已卸载", "AbortError")
     const adapter = this.adapter
     const task = Promise.resolve().then(() => {
@@ -56,29 +61,30 @@ export default class TongRuntime {
     const config = validateConfig(input)
     if (config.enabled) connectionSettings(config, this.server)
     const revision = ++this.revision
-    const task = this.queue.catch(() => {}).then(async () => {
-      if (this.closed || revision !== this.revision) return false
-      if (isDeepStrictEqual(config, this.adapter.config)) return false
-      if (this.tasks.size)
-        this.host.makeLog("info", "配置已更新，等待当前操作完成后应用", "Tong")
-      await Promise.allSettled([...this.tasks])
-      if (this.closed || revision !== this.revision) return false
-      const previous = this.adapter
-      const adapter = new TongAdapter(config, this.host, this.server)
-      // 保留群消息回执，以及同一管理服务的连接指纹，避免重复登录或无谓重连。
-      adapter.loginMessages = new Map(previous.loginMessages)
-      await previous.close()
-      if (this.closed) return false
-      if (previous.config.baseUrl === config.baseUrl)
-        adapter.connectionCache = new Map(previous.connectionCache)
-      this.adapter = adapter
-      ctx.adapter = adapter
-      ctx.config = config
-      this.host.adapter.push(adapter)
-      adapter.load()
-      this.host.makeLog("info", "配置已自动生效", "Tong")
-      return true
-    })
+    const task = this.queue
+      .catch(() => {})
+      .then(async () => {
+        if (this.closed || revision !== this.revision) return false
+        if (isDeepStrictEqual(config, this.adapter.config)) return false
+        if (this.tasks.size) this.host.makeLog("info", "配置已更新，等待当前操作完成后应用", "Tong")
+        while (this.tasks.size) await Promise.allSettled([...this.tasks])
+        if (this.closed || revision !== this.revision) return false
+        const previous = this.adapter
+        const adapter = new TongAdapter(config, this.host, this.server)
+        // 保留群消息回执，以及同一管理服务的连接指纹，避免重复登录或无谓重连。
+        adapter.loginMessages = new Map(previous.loginMessages)
+        await previous.close()
+        if (this.closed) return false
+        if (previous.config.baseUrl === config.baseUrl)
+          adapter.connectionCache = new Map(previous.connectionCache)
+        this.adapter = adapter
+        ctx.adapter = adapter
+        ctx.config = config
+        this.host.adapter.push(adapter)
+        adapter.load()
+        this.host.makeLog("info", "配置已自动生效", "Tong")
+        return true
+      })
     this.queue = task
     return task
   }

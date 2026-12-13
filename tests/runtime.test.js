@@ -338,6 +338,7 @@ test("原子保存只在完整 YAML 写好后替换，重命名失败保留旧�
   await saving
   assert.equal((await loadConfig()).username, "new")
   await assert.rejects(fs.access(temporary), { code: "ENOENT" })
+  fs.rename.mock.restore()
   t.mock.method(fs, "rename", async () => {
     throw new Error("rename failed")
   })
@@ -379,4 +380,86 @@ test("等待配置应用期间多次保存只追加一次最新刷新，不积�
   await delay(100)
   assert.deepEqual(applied, ["first", "latest"])
   assert.deepEqual(errors, [])
+})
+
+test("配置更新等待登录结束时，验证指令仍能推进原登录任务", async t => {
+  const { runtime, config } = await fixture(t)
+  const previous = runtime.adapter
+  const started = deferred()
+  const finish = deferred()
+  t.after(() => finish.resolve())
+  const login = runtime.run(async adapter => {
+    adapter.pending.set("private", finish.promise)
+    started.resolve()
+    try {
+      await finish.promise
+    } finally {
+      adapter.pending.delete("private")
+    }
+  })
+  await started.promise
+  const update = runtime.update({ ...config, defaultProtocol: "Mac" })
+  await delay(0)
+  await runtime.run(
+    adapter => {
+      assert.equal(adapter, previous)
+      finish.resolve()
+    },
+    { continuation: true },
+  )
+  await login
+  await update
+  assert.notEqual(runtime.adapter, previous)
+  assert.equal(runtime.adapter.config.defaultProtocol, "Mac")
+})
+
+test("配置更新等待时同会话可以继续并替换登录，其他会话仍等待且更新不打断新任务", async t => {
+  const { runtime, config } = await fixture(t)
+  const previous = runtime.adapter
+  const started = deferred()
+  const first = deferred()
+  const second = deferred()
+  const resumed = deferred()
+  t.after(() => {
+    first.resolve()
+    second.resolve()
+  })
+  const login = runtime.run(async adapter => {
+    adapter.pending.set("private", first.promise)
+    started.resolve()
+    await first.promise
+  })
+  await started.promise
+  const update = runtime.update({ ...config, defaultProtocol: "Mac" })
+  await delay(0)
+  let otherRan = false
+  const other = runtime.run(
+    () => {
+      otherRan = true
+    },
+    { continuation: "other" },
+  )
+  const restart = runtime.run(
+    async adapter => {
+      assert.equal(adapter, previous)
+      first.resolve()
+      adapter.pending.set("private", second.promise)
+      resumed.resolve()
+      await second.promise
+      adapter.pending.delete("private")
+    },
+    { continuation: "private" },
+  )
+  await resumed.promise
+  await login
+  await delay(0)
+  assert.equal(otherRan, false)
+  assert.equal(runtime.adapter, previous)
+  assert.equal(previous.controller.signal.aborted, false)
+  second.resolve()
+  await restart
+  await update
+  await other
+  assert.equal(otherRan, true)
+  assert.notEqual(runtime.adapter, previous)
 })

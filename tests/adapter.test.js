@@ -15,6 +15,7 @@ import { loginRequest } from "../core/login.js"
 import TongRuntime from "../core/runtime.js"
 
 import { translateStatus } from "../core/errors.js"
+import { parsePasswordLogin } from "../core/verification.js"
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF2kAAAAASUVORK5CYII=",
   "base64",
@@ -70,6 +71,13 @@ async function fixture(t, overrides = {}) {
     deleteFailure: false,
     startError: "",
     qrError: "QR_CANCELLED",
+    passwordStarts: 0,
+    stops: 0,
+    passwordError: "",
+    challenge: null,
+    verifyError: "",
+    onPassword() {},
+    onVerify() {},
     onConnection() {},
   }
   const server = http.createServer(async (req, res) => {
@@ -126,6 +134,31 @@ async function fixture(t, overrides = {}) {
         state.instances.splice(index, 1)
         state.connections = state.connections.filter(row => row.instanceId !== id)
         state.deletes++
+        return json({ ok: true })
+      }
+      if (path.endsWith("/password-login")) {
+        state.passwordStarts++
+        assert.equal(typeof body.uin, "string")
+        assert.equal(typeof body.password, "string")
+        if (state.passwordError) return json({ error: { code: state.passwordError } }, 409)
+        const row = state.instances.find(item => path === `/instances/${item.id}/password-login`)
+        if (!row) return json({ error: { code: "ACCOUNT_NOT_FOUND" } }, 404)
+        Object.assign(row, { connected: true, error: null, state: "authenticating" })
+        state.onPassword(row, body)
+        return json({ ok: true })
+      }
+      if (path.endsWith("/verification")) {
+        if (req.method === "GET") return json({ challenge: state.challenge })
+        assert.equal(body.id, state.challenge.id)
+        if (state.verifyError) return json({ error: { code: state.verifyError } }, 422)
+        state.onVerify(body.answer)
+        return json({ ok: true })
+      }
+      if (path.endsWith("/stop")) {
+        state.stops++
+        const row = state.instances.find(item => path === `/instances/${item.id}/stop`)
+        Object.assign(row, { connected: false, online: false, state: "stopped" })
+        state.challenge = null
         return json({ ok: true })
       }
       if (path.endsWith("/start")) {
@@ -468,22 +501,25 @@ test("扫码默认 Linux，上线后配置 OneBot，等待核心适配器注册�
   const { state, adapter, bot } = await fixture(t)
   let images = 0
   const messages = []
-  const pending = adapter.login({ key: "scan", requesterId: "2339890945" }, message => {
+  const onMessage = message => {
     messages.push(message)
     if (Array.isArray(message)) {
       images++
       Object.assign(state.instances[0], { online: true, uin: 123456, state: "online" })
     }
+  }
+  const pending = adapter.login({ key: "scan", requesterId: "2339890945" }, onMessage)
+  const resumed = []
+  await adapter.login({ key: "scan" }, message => {
+    resumed.push(message)
+    if (message !== "正在准备登录，请稍候") onMessage(message)
   })
-  await assert.rejects(
-    adapter.login({ key: "scan" }, () => {}),
-    /已有登录任务/,
-  )
+  assert.equal(resumed[0], "正在准备登录，请稍候")
   const row = await pending
   assert.equal(row.profile, profiles.Linux)
   assert.equal(images, 1)
   assert.ok(Array.isArray(messages[0]))
-  assert.equal(messages[0][0], "请使用 QQ摄像头 扫码登录")
+  assert.equal(messages[0][0], "机器人QQ 摄像头 扫码登录")
   assert.deepEqual(messages[0][1].file, png)
   assert.match(
     row.displayName,
@@ -605,6 +641,8 @@ test("Yunzai 现有 OneBotv11 适配器接收标准群消息并通过 WS 发送�
   globalThis.Bot = bot
   globalThis.logger = { magenta: value => value }
   await import("../../adapter/OneBotv11.js")
+  // 当前宿主在群消息投递前异步补全成员；此测试只验证收发，独立模拟该准备步骤。
+  t.mock.method(bot.adapter[0], "ensureMembers", async () => {})
   const onebot = bot.adapter[0]
   const requests = []
   const ws = {
@@ -647,6 +685,7 @@ test("Yunzai 现有 OneBotv11 适配器接收标准群消息并通过 WS 发送�
     }),
     ws,
   )
+  await delay(0)
   assert.equal(bot.events.at(-1).name, "message.group.normal")
   assert.equal(bot.events.at(-1).data.message[0].text, "#帮助")
   const result = await onebot.sendGroupMsg(
@@ -830,7 +869,7 @@ test("登录指令引用原消息，扫码提示与 PNG 在同一条回复且不
     await command.Login()
     assert.equal(replies.length, 2)
     assert.equal(replies[0].quote, true)
-    assert.deepEqual(replies[0].message, ["请使用 QQ摄像头 扫码登录", { type: "image", file: png }])
+    assert.deepEqual(replies[0].message, ["机器人QQ 摄像头 扫码登录", { type: "image", file: png }])
     assert.deepEqual(replies[1], { message: "登录成功，共 1 个账号", quote: true })
     assert.match(state.instances[0].displayName, /^2339890945 - /)
   } finally {
@@ -998,7 +1037,7 @@ test("登录快速失败后仍忽略原消息的其他 Bot 副本，新发送的
   )
 })
 
-test("扫码期间同一人在群里再次发命令，仅提示一次已有任务且不创建新实例", async t => {
+test("扫码期间再次发命令重发当前二维码，同一条消息的其他 Bot 副本仍去重", async t => {
   const { state, adapter } = await fixture(t)
   ctx.adapter = adapter
   t.after(() => (ctx.adapter = null))
@@ -1014,7 +1053,7 @@ test("扫码期间同一人在群里再次发命令，仅提示一次已有任�
   const copy = await loginCommand(groupLogin({ self_id: 789012, time: 1800000001 }), replies)
   await Promise.all([next.Login(), copy.Login()])
   assert.equal(state.creates, 1)
-  assert.equal(replies.filter(reply => String(reply.message).includes("已有登录任务")).length, 1)
+  assert.equal(replies.filter(reply => Array.isArray(reply.message)).length, 2)
   Object.assign(state.instances[0], { online: true, uin: 789012 })
   await pending
   assert.equal(replies.length, 3)
@@ -1229,4 +1268,548 @@ test("没有账号时仍只输出三行零数量", async t => {
   })
   await command.List()
   assert.deepEqual(replies, ["Linux 0\nMac 0\n共 0"])
+})
+
+const passwordRequest = {
+  key: "password-private",
+  target: "123456",
+  uin: "123456",
+  password: "test QQ password",
+}
+const challenge = (kind, fields = {}) => ({
+  id: `challenge-${kind}`,
+  kind,
+  expiresAt: Date.now() + 60000,
+  ...fields,
+})
+
+test("密码登录创建指定协议实例，直接启动新接口，上线且 OneBot 接入后才报告成功", async t => {
+  const { adapter, state } = await fixture(t)
+  state.onPassword = (row, body) => {
+    assert.equal(body.password, passwordRequest.password)
+    Object.assign(row, { uin: Number(body.uin), online: true, hasTickets: true, state: "online" })
+  }
+  const messages = []
+  const row = await adapter.login({ ...passwordRequest, protocol: "Mac" }, message =>
+    messages.push(message),
+  )
+  assert.equal(row.profile, profiles.Mac)
+  assert.equal(state.passwordStarts, 1)
+  assert.equal(state.starts, 0)
+  assert.equal(
+    state.requests.some(item => item.path.endsWith("/qr")),
+    false,
+  )
+  assert.deepEqual(messages, ["登录成功，共 1 个账号"])
+  assert.equal(state.connections.length, 1)
+  assert.equal(adapter.verifications.size, 0)
+  assert.equal(adapter.instanceLocks.size, 0)
+})
+
+test("密码登录多步验证、验证码前导零、重复提交防护与会话隔离", async t => {
+  const { adapter, state } = await fixture(t)
+  state.onPassword = row => {
+    row.state = "waiting-for-sms-request"
+    state.challenge = challenge("sms_request", { receive: true, uplink: false })
+  }
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  const messages = []
+  const login = adapter.login(passwordRequest, message => {
+    messages.push(message)
+    ready()
+  })
+  await prompted
+  await assert.rejects(
+    adapter.verifyLogin("other-private", "收短信", () => {}),
+    /没有待处理/,
+  )
+  state.onVerify = answer => assert.deepEqual(answer, { kind: "send_sms" })
+  await adapter.verifyLogin(passwordRequest.key, "收短信", () => {})
+  await assert.rejects(
+    adapter.verifyLogin(passwordRequest.key, "收短信", () => {}),
+    /已提交/,
+  )
+  state.challenge = challenge("sms", { resendAt: 0, invalid: false })
+  state.instances[0].state = "waiting-for-sms"
+  state.onVerify = answer => {
+    assert.deepEqual(answer, { kind: "sms", code: "012345" })
+    Object.assign(state.instances[0], {
+      online: true,
+      hasTickets: true,
+      uin: 123456,
+      state: "online",
+    })
+    state.challenge = null
+  }
+  await adapter.verifyLogin(passwordRequest.key, "012345", () => {})
+  await login
+  assert.equal(messages.filter(message => String(message).includes("获取验证码")).length, 1)
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
+  assert.equal(adapter.pending.size, 0)
+})
+
+test("验证输入错误不会结束密码登录，修正后可以再次提交", async t => {
+  const { adapter, state } = await fixture(t)
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  state.onPassword = row => {
+    row.state = "waiting-for-verify-uin"
+    state.challenge = challenge("verify_uin")
+  }
+  const login = adapter.login(passwordRequest, () => ready())
+  await prompted
+  state.verifyError = "LOGIN_VERIFY_UIN_MISMATCH"
+  await assert.rejects(
+    adapter.verifyLogin(passwordRequest.key, "654321", () => {}),
+    { code: state.verifyError },
+  )
+  assert.equal(adapter.pending.size, 1)
+  state.verifyError = ""
+  state.onVerify = () => Object.assign(state.instances[0], { online: true, uin: 123456 })
+  await adapter.verifyLogin(passwordRequest.key, "123456", () => {})
+  await login
+})
+
+for (const cancel of [true, false])
+  test(`密码登录${cancel ? "取消" : "超时"}停止任务，保留旧票据并释放锁`, async t => {
+    const { adapter, state } = await fixture(t)
+    state.instances.push(instance({ online: false, connected: false, hasTickets: true }))
+    state.onPassword = row => {
+      row.state = cancel ? "waiting-for-device" : "waiting-for-sms"
+      state.challenge = cancel
+        ? challenge("device", { url: "https://accounts.qq.com/safe/verify?sig=test" })
+        : challenge("sms", { resendAt: 0 })
+    }
+    let ready
+    const prompted = new Promise(resolve => {
+      ready = resolve
+    })
+    const messages = []
+    const login = adapter.login({ ...passwordRequest, requesterId: "2339890945" }, message => {
+      messages.push(message)
+      ready()
+    })
+    const rejected = assert.rejects(login, cancel ? /密码登录已取消/ : /密码登录等待超时/)
+    await prompted
+    if (cancel) {
+      const expected = "用原QQ 123456 扫码授权\n可用 相册扫码 长按识别"
+      assert.equal(messages[0][0], expected)
+      await adapter.verifyLogin(passwordRequest.key, "", message => {
+        assert.equal(message[0], expected)
+      })
+      await adapter.cancelLogin(passwordRequest.key)
+    }
+    await rejected
+    assert.equal(state.stops, 1)
+    assert.equal(state.deletes, 0)
+    assert.equal(state.instances[0].hasTickets, true)
+    assert.equal(adapter.pending.size, 0)
+    assert.equal(adapter.verifications.size, 0)
+    assert.equal(adapter.instanceLocks.size, 0)
+  })
+
+test("密码错误清理新实例，已有在线账号不会重复发送密码", async t => {
+  const { adapter, state } = await fixture(t)
+  state.onPassword = row =>
+    Object.assign(row, { connected: false, state: "error", error: "LOGIN_PASSWORD_INVALID" })
+  await assert.rejects(
+    adapter.login(passwordRequest, () => {}),
+    /LOGIN_PASSWORD_INVALID/,
+  )
+  assert.equal(state.deletes, 1)
+  assert.equal(state.stops, 0)
+  state.instances.push(instance({ hasTickets: true }))
+  await adapter.login(passwordRequest, () => {})
+  assert.equal(state.passwordStarts, 1)
+})
+
+test("已有密码登录任务被拒绝时不停止或删除原任务", async t => {
+  const { adapter, state } = await fixture(t)
+  state.instances.push(instance({ online: false, connected: true, hasTickets: true }))
+  await assert.rejects(
+    adapter.login(passwordRequest, () => {}),
+    /已有登录任务/,
+  )
+  assert.equal(state.passwordStarts, 0)
+  assert.equal(state.stops, 0)
+  assert.equal(state.deletes, 0)
+})
+
+test("密码指令保留密码中的空格，回复不引用原命令，群聊不提交密码", async t => {
+  const { adapter, state } = await fixture(t)
+  const { TongCommand } = await import("../apps/tong.js")
+  ctx.adapter = adapter
+  t.after(() => {
+    ctx.adapter = null
+  })
+  const command = new TongCommand()
+  const replies = []
+  command.reply = async (message, quote) => {
+    replies.push({ message, quote })
+  }
+  command.e = {
+    self_id: "stdin",
+    user_id: "2339890945",
+    group_id: 12345,
+    msg: "#QQ登录 Mac 123456:has spaces",
+  }
+  await command.Login()
+  assert.equal(state.passwordStarts, 0)
+  assert.equal(state.creates, 0)
+  delete command.e.group_id
+  state.onPassword = (row, body) => {
+    assert.equal(body.password, "has spaces")
+    Object.assign(row, { online: true, uin: 123456, state: "online" })
+  }
+  await command.Login()
+  assert.equal(state.instances[0].profile, profiles.Mac)
+  assert.ok(replies.every(reply => reply.quote === false))
+  assert.ok(replies.every(reply => !String(reply.message).includes("has spaces")))
+})
+
+test("冒号密码参数保留原文，支持协议和别名，并校验空密码、分隔符及字节限制", () => {
+  assert.equal(parsePasswordLogin("#Tong登录 Linux 123456:pass word ").password, "pass word ")
+  assert.equal(parsePasswordLogin("#QQ登录123456: pass word ").password, " pass word ")
+  assert.equal(parsePasswordLogin("#QQ登录123456:secret").uin, "123456")
+  assert.equal(parsePasswordLogin("#QQ登录 Mac 123456:PWD").protocol, "Mac")
+  assert.equal(parsePasswordLogin("#QQ登录 123456:Mac").password, "Mac")
+  assert.throws(() => parsePasswordLogin("#QQ登录123456:" + "中".repeat(86)), /UTF-8/)
+  assert.throws(() => parsePasswordLogin("#QQ登录123456:bad\0password"), /空字符/)
+  for (const input of [
+    "#QQ登录123456:",
+    "#QQ登录123456:a:b",
+    "#QQ登录 123456 secret",
+    "#QQ密码登录 123456:secret",
+  ])
+    assert.throws(() => parsePasswordLogin(input), /格式/)
+})
+
+test("统一登录指令按冒号分流，兼容紧贴账号、可选协议与已有扫码用法", async t => {
+  const { adapter } = await fixture(t)
+  const { TongCommand } = await import("../apps/tong.js")
+  ctx.adapter = adapter
+  t.after(() => {
+    ctx.adapter = null
+  })
+  const calls = []
+  t.mock.method(adapter, "login", async (args, send) => {
+    calls.push(args)
+    await send("登录成功")
+  })
+  const command = new TongCommand()
+  const replies = []
+  command.e = { self_id: "stdin", user_id: "2339890945" }
+  command.reply = async (message, quote) => {
+    replies.push({ message, quote })
+  }
+  for (const [msg, protocol] of [
+    ["#QQ登录123456:PWD", undefined],
+    ["#QQ登录 123456:PWD", undefined],
+    ["#QQ登录 Mac 123456:PWD", "Mac"],
+    ["#QQ登录 Linux 123456:PWD", "Linux"],
+    ["#Tong登录123456:PWD", undefined],
+  ]) {
+    assert.ok(command.rule[0].reg.test(msg))
+    command.e.msg = msg
+    await command.Login()
+    assert.equal(calls.at(-1).uin, "123456")
+    assert.equal(calls.at(-1).password, "PWD")
+    assert.equal(calls.at(-1).protocol, protocol)
+    assert.equal(replies.at(-1).quote, false)
+  }
+  for (const [msg, target, protocol] of [
+    ["#QQ登录", "", undefined],
+    ["#QQ登录 Mac", "", "Mac"],
+    ["#QQ登录 123456", "123456", undefined],
+    ["#QQ登录 123456 Linux", "123456", "Linux"],
+    ["#QQ登录 Mac instance-1", "instance-1", "Mac"],
+  ]) {
+    assert.ok(command.rule[0].reg.test(msg))
+    command.e.msg = msg
+    await command.Login()
+    assert.equal(calls.at(-1).password, undefined)
+    assert.equal(calls.at(-1).target, target)
+    assert.equal(calls.at(-1).protocol, protocol)
+    assert.equal(replies.at(-1).quote, true)
+  }
+  assert.equal(command.rule[0].reg.test("#QQ密码登录 123456:PWD"), false)
+  const count = calls.length
+  for (const msg of ["#QQ登录123456:", "#QQ登录123456:a:b"]) {
+    command.e.msg = msg
+    await command.Login()
+    assert.equal(calls.length, count)
+    assert.equal(replies.at(-1).quote, false)
+    assert.match(replies.at(-1).message, /英文冒号/)
+  }
+})
+
+for (const cancel of [true, false])
+  test(`已有无票据实例密码登录${cancel ? "取消" : "失败"}后保留设备与配置`, async t => {
+    const { adapter, state } = await fixture(t)
+    state.instances.push(instance({ online: false, connected: false, hasTickets: false }))
+    state.onPassword = row => {
+      if (!cancel) Object.assign(row, { connected: false, error: "LOGIN_PASSWORD_INVALID" })
+      else {
+        row.state = "waiting-for-sms"
+        state.challenge = challenge("sms", { resendAt: 0 })
+      }
+    }
+    let ready
+    const prompted = new Promise(resolve => {
+      ready = resolve
+    })
+    const login = adapter.login(passwordRequest, () => ready())
+    const rejected = assert.rejects(login, cancel ? /密码登录已取消/ : /LOGIN_PASSWORD_INVALID/)
+    if (cancel) {
+      await prompted
+      await adapter.cancelLogin(passwordRequest.key)
+    }
+    await rejected
+    assert.equal(state.deletes, 0)
+    assert.equal(state.instances.length, 1)
+    assert.equal(state.instances[0].id, "instance-1")
+  })
+
+test("重复密码登录或仅发送登录指令会重发当前验证，不重复提交密码", async t => {
+  const { adapter, state } = await fixture(t)
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice", { sms: false })
+  }
+  const firstMessages = []
+  const login = adapter.login(passwordRequest, message => {
+    firstMessages.push(message)
+    ready()
+  })
+  await prompted
+  const messages = []
+  await Promise.all([
+    adapter.login(passwordRequest, message => messages.push(message)),
+    adapter.login(passwordRequest, () => assert.fail("并发继续不能重复回复")),
+  ])
+  assert.deepEqual(messages, ["推荐：#Tong验证 设备\n备用：#Tong验证 手机\n放弃：#Tong取消登录"])
+  await adapter.login({ key: passwordRequest.key }, message => messages.push(message))
+  assert.equal(messages.length, 2)
+  assert.equal(state.creates, 1)
+  assert.equal(state.passwordStarts, 1)
+  assert.equal(state.stops, 0)
+  Object.assign(state.instances[0], { online: true, uin: 123456, hasTickets: true })
+  await login
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
+  assert.equal(firstMessages.length, 1)
+})
+
+test("验证过期后重复密码登录先停止旧任务再重新开始，已有实例与票据保留", async t => {
+  const { adapter, state } = await fixture(t)
+  state.instances.push(instance({ online: false, connected: false, hasTickets: true }))
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+  }
+  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  await prompted
+  const session = adapter.loginTasks.get(passwordRequest.key)
+  session.challengeExpiresAt = Date.now() - 1
+  state.challenge = null
+  state.onPassword = (row, body) => {
+    assert.equal(state.stops, 1)
+    assert.equal(body.password, "new password")
+    Object.assign(row, { online: true, uin: 123456, state: "online" })
+  }
+  const messages = []
+  await adapter.login({ ...passwordRequest, password: "new password" }, message =>
+    messages.push(message),
+  )
+  assert.equal((await first).name, "AbortError")
+  assert.equal(state.creates, 0)
+  assert.equal(state.passwordStarts, 2)
+  assert.equal(state.deletes, 0)
+  assert.equal(state.instances[0].hasTickets, true)
+  assert.match(messages[0], /重新开始登录/)
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
+  assert.equal(adapter.pending.size, 0)
+  assert.equal(adapter.instanceLocks.size, 0)
+  assert.equal(adapter.loginTasks.size, 0)
+  assert.equal(adapter.loginResumes.size, 0)
+})
+
+test("失效密码任务无密码时结束旧任务并提示重新输入，不改为扫码", async t => {
+  const { adapter, state } = await fixture(t)
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+  }
+  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  await prompted
+  state.challenge.expiresAt = Date.now() - 1
+  const messages = []
+  await adapter.login({ key: passwordRequest.key }, message => messages.push(message))
+  await first
+  assert.deepEqual(messages, ["原密码登录任务已结束，请重新发送 #QQ登录QQ号:密码"])
+  assert.equal(state.stops, 1)
+  assert.equal(state.passwordStarts, 1)
+  assert.equal(state.starts, 0)
+  assert.equal(adapter.pending.size, 0)
+})
+
+test("扫码二维码失效时停止并清理旧实例，再次并发指令只重建一次", async t => {
+  const { adapter, state } = await fixture(t)
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  const first = adapter.login({ key: "scan-restart" }, () => ready()).catch(error => error)
+  await prompted
+  state.qrStatus = 409
+  const messages = []
+  const send = message => {
+    messages.push(message)
+    if (typeof message === "string" && message.includes("重新开始")) state.qrStatus = 200
+    if (Array.isArray(message)) Object.assign(state.instances[0], { online: true, uin: 123456 })
+  }
+  await Promise.all([
+    adapter.login({ key: "scan-restart" }, send),
+    adapter.login({ key: "scan-restart" }, () => assert.fail("并发重启不能重复回复")),
+  ])
+  assert.equal((await first).name, "AbortError")
+  assert.equal(state.stops, 1)
+  assert.equal(state.deletes, 1)
+  assert.equal(state.creates, 2)
+  assert.equal(state.starts, 2)
+  assert.equal(messages.filter(message => Array.isArray(message)).length, 1)
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
+  assert.equal(adapter.instanceLocks.size, 0)
+})
+
+test("同会话切换 QQ 时结束旧密码任务，再按新账号开始", async t => {
+  const { adapter, state } = await fixture(t)
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+  }
+  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  await prompted
+  state.onPassword = (row, body) => {
+    assert.equal(state.stops, 1)
+    assert.equal(body.uin, "654321")
+    Object.assign(row, { online: true, uin: 654321 })
+  }
+  await adapter.login({ ...passwordRequest, target: "654321", uin: "654321" }, () => {})
+  await first
+  assert.equal(state.passwordStarts, 2)
+  assert.equal(state.deletes, 1)
+  assert.equal(state.instances.length, 1)
+  assert.equal(state.instances[0].uin, 654321)
+})
+
+test("继续任务读取失败时保留旧任务，重启清理失败时不创建第二个任务", async t => {
+  const { adapter, state } = await fixture(t)
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+  }
+  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  await prompted
+  const read = t.mock.method(adapter.api, "instances", async () => {
+    throw new Error("服务暂时不可用")
+  })
+  await assert.rejects(
+    adapter.login(passwordRequest, () => {}),
+    /服务暂时不可用/,
+  )
+  assert.equal(adapter.pending.size, 1)
+  assert.equal(state.stops, 0)
+  read.mock.restore()
+  state.deleteFailure = true
+  state.challenge.expiresAt = Date.now() - 1
+  await assert.rejects(
+    adapter.login(passwordRequest, () => {}),
+    /清理失败/,
+  )
+  await first
+  assert.equal(state.passwordStarts, 1)
+  assert.equal(state.creates, 1)
+  assert.equal(adapter.pending.size, 0)
+})
+
+test("密码任务重新开始后再次发送登录可继续新任务，不被旧重启 Promise 阻塞", async t => {
+  const { adapter, state } = await fixture(t)
+  let ready
+  const firstPrompt = new Promise(resolve => {
+    ready = resolve
+  })
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+  }
+  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  await firstPrompt
+  state.challenge.expiresAt = Date.now() - 1
+  let newReady
+  const newPrompt = new Promise(resolve => {
+    newReady = resolve
+  })
+  const restarted = adapter.login(passwordRequest, message => {
+    if (String(message).includes("推荐：")) newReady()
+  })
+  await newPrompt
+  const messages = []
+  await adapter.login(passwordRequest, message => messages.push(message))
+  assert.match(messages[0], /推荐：#Tong验证 设备/)
+  assert.equal(state.passwordStarts, 2)
+  assert.equal(state.stops, 1)
+  Object.assign(state.instances[0], { online: true, uin: 123456 })
+  await restarted
+  await first
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
+})
+
+test("已有无票据扫码实例失效清理后，按原 QQ 目标重试能创建新实例", async t => {
+  const { adapter, state } = await fixture(t)
+  state.instances.push(
+    instance({ id: "existing-scan", online: false, connected: false, hasTickets: false }),
+  )
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  const request = { key: "target-scan", target: "123456" }
+  const first = adapter.login(request, () => ready()).catch(error => error)
+  await prompted
+  state.qrStatus = 409
+  await adapter.login(request, message => {
+    if (typeof message === "string" && message.includes("重新开始")) state.qrStatus = 200
+    if (Array.isArray(message)) Object.assign(state.instances[0], { online: true, uin: 123456 })
+  })
+  await first
+  assert.equal(state.stops, 1)
+  assert.equal(state.deletes, 1)
+  assert.equal(state.creates, 1)
+  assert.equal(state.starts, 2)
+  assert.equal(state.instances[0].uin, 123456)
 })

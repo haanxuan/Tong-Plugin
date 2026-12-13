@@ -5,7 +5,7 @@ export function supportGuoba() {
     pluginInfo: {
       name: "Tong-Plugin",
       title: "Tong.Bot 适配器",
-      description: "管理 API 扫码登录，自动配置 OneBot 反向 WS，由 Yunzai OneBotv11 收发消息",
+      description: "管理 API 扫码、密码登录，自动配置 OneBot 反向 WS，由 Yunzai OneBotv11 收发消息",
       isV3: true,
       isV2: false,
       icon: "mdi:qqchat",
@@ -17,8 +17,7 @@ export function supportGuoba() {
           field: "baseUrl",
           label: "Tong.Bot 服务地址",
           component: "Input",
-          bottomHelpMessage:
-            "默认 http://127.0.0.1:8080；填写服务根地址，插件自动追加 /admin/api",
+          bottomHelpMessage: "默认 http://127.0.0.1:8080；填写服务根地址，插件自动追加 /admin/api",
         },
         { field: "username", label: "管理账号", component: "Input" },
         {
@@ -58,7 +57,8 @@ export function supportGuoba() {
           label: "接入实例 ID",
           component: "GTags",
           componentProps: { allowAdd: true, allowDel: true },
-          bottomHelpMessage: "留空时插件指令可管理全部账号；填写后只限制插件指令操作范围，不限制 Tong.Bot 全局 WS。",
+          bottomHelpMessage:
+            "留空时插件指令可管理全部账号；填写后只限制插件指令操作范围，不限制 Tong.Bot 全局 WS。",
         },
         {
           field: "loginTimeoutSeconds",
