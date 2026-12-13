@@ -308,9 +308,10 @@ export default class TongAdapter {
     if (!sameTarget || !sameProtocol || !sameMethod)
       return this.restartLogin(request, send, session, false)
     if (session.signal.aborted) return this.restartLogin(request, send, session)
+    // 仍在准备阶段时不发过渡提示，首个二维码或验证提示会紧随其后。
     if (!session.ready) {
       session.send = send
-      return send("正在准备登录，请稍候")
+      return
     }
     const signal = AbortSignal.any([
       this.controller.signal,
@@ -323,8 +324,7 @@ export default class TongAdapter {
       return this.restartLogin(request, send, session)
     let message
     if (row.online) message = "QQ 已登录，正在确认 OneBot 接入"
-    else if (session.busy) message = "验证结果正在提交，请稍候"
-    else {
+    else if (!session.busy) {
       if (session.passwordLogin && row.state?.startsWith("waiting-for-")) {
         const { challenge } = await this.api.verification(row.id, signal)
         if (
@@ -363,10 +363,9 @@ export default class TongAdapter {
         }
         if (qr) message = ["机器人QQ 摄像头 扫码登录", { type: "image", file: qr }]
       }
-      message ??= "正在继续登录，等待 QQ 返回下一步"
     }
     session.send = send
-    return send(message)
+    if (message) return send(message)
   }
 
   // 登录任务内查询第三方 Ticket：确认接口空闲后提示验证页，再用 ticket/randstr 自动提交。
@@ -671,7 +670,6 @@ export default class TongAdapter {
       const answer = verificationAnswer(challenge, input)
       await this.api.verify(instanceId, challenge.id, answer, signal)
       session.submittedId = challenge.id
-      await send("验证结果已提交，等待 QQ 返回下一步")
     } finally {
       session.busy = false
     }

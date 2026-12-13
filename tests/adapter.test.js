@@ -541,9 +541,10 @@ test("扫码默认 Linux，上线后配置 OneBot，等待核心适配器注册�
   const resumed = []
   await adapter.login({ key: "scan" }, message => {
     resumed.push(message)
-    if (message !== "正在准备登录，请稍候") onMessage(message)
+    onMessage(message)
   })
-  assert.equal(resumed[0], "正在准备登录，请稍候")
+  // 准备阶段不再回复过渡提示，直接等首个二维码或验证提示。
+  assert.deepEqual(resumed, [])
   const row = await pending
   assert.equal(row.profile, profiles.Linux)
   assert.equal(images, 1)
@@ -1495,7 +1496,8 @@ test("密码指令保留密码中的空格，回复不引用原命令，群聊�
   assert.equal(state.passwordStarts, 1)
   assert.equal(state.creates, 1)
   assert.equal(state.instances[0].profile, profiles.Mac)
-  assert.ok(replies.every(reply => reply.quote === false))
+  // 回复引用触发命令，避免链接成为孤立消息；回复正文仍不含密码。
+  assert.ok(replies.every(reply => reply.quote === true))
   assert.ok(replies.every(reply => !String(reply.message).includes("has spaces")))
 })
 
@@ -1547,7 +1549,7 @@ test("统一登录指令按冒号分流，兼容紧贴账号、可选协议与�
     assert.equal(calls.at(-1).uin, "123456")
     assert.equal(calls.at(-1).password, "PWD")
     assert.equal(calls.at(-1).protocol, protocol)
-    assert.equal(replies.at(-1).quote, false)
+    assert.equal(replies.at(-1).quote, true)
   }
   for (const [msg, target, protocol] of [
     ["#QQ登录", "", undefined],
@@ -1570,7 +1572,7 @@ test("统一登录指令按冒号分流，兼容紧贴账号、可选协议与�
     command.e.msg = msg
     await command.Login()
     assert.equal(calls.length, count)
-    assert.equal(replies.at(-1).quote, false)
+    assert.equal(replies.at(-1).quote, true)
     assert.match(replies.at(-1).message, /英文冒号/)
   }
 })
@@ -1949,4 +1951,27 @@ test("自动 Ticket 可关闭，关闭后仍走手动验证提示", async t => {
   assert.ok(!messages.some(message => String(message).includes("自动获取 Ticket")))
   Object.assign(state.instances[0], { online: true, uin: 123456 })
   await login
+})
+
+test("取消登录回复引用原命令，失败时同样引用", async t => {
+  const { adapter } = await fixture(t)
+  const { TongCommand } = await import("../apps/tong.js")
+  ctx.adapter = adapter
+  t.after(() => {
+    ctx.adapter = null
+  })
+  const command = new TongCommand()
+  const replies = []
+  command.reply = async (message, quote) => replies.push({ message, quote })
+  command.e = { self_id: "stdin", user_id: "2339890945", msg: "#Tong取消登录" }
+  t.mock.method(adapter, "cancelLogin", async () => {})
+  await command.CancelLogin()
+  assert.deepEqual(replies, [{ message: "已取消本次登录", quote: true }])
+  adapter.cancelLogin.mock.restore()
+  t.mock.method(adapter, "cancelLogin", async () => {
+    throw new Error("当前会话没有待处理的密码登录任务")
+  })
+  await command.CancelLogin()
+  assert.equal(replies.at(-1).quote, true)
+  assert.match(replies.at(-1).message, /没有待处理/)
 })

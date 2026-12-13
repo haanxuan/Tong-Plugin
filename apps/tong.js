@@ -110,7 +110,7 @@ export class TongCommand extends plugin {
       async adapter => {
         if (passwordLogin) {
           const credentials = parsePasswordLogin(this.e.msg)
-          await adapter.login({ ...credentials, ...request }, message => this.reply(message, false))
+          await adapter.login({ ...credentials, ...request }, message => this.reply(message, true))
           return
         }
         const args = input.trim().split(/\s+/).filter(Boolean)
@@ -131,7 +131,7 @@ export class TongCommand extends plugin {
         await adapter.login({ target, protocol, ...request }, message => this.reply(message, true))
       },
       "登录失败：",
-      { quote: !passwordLogin, continuation: request.key },
+      { quote: true, continuation: request.key },
     )
   }
 
@@ -143,20 +143,24 @@ export class TongCommand extends plugin {
         adapter.verifyLogin(
           request.key,
           String(this.e.msg).replace(/^#Tong验证\s*/i, ""),
-          message => this.reply(message, false),
+          message => this.reply(message, true),
         ),
       "验证失败：",
-      { quote: false, continuation: true },
+      { quote: true, continuation: true },
     )
   }
 
   CancelLogin() {
     const request = loginRequest(this.e)
     if (!request) return true
-    return this.execute(adapter => adapter.cancelLogin(request.key), "取消失败：", {
-      quote: false,
-      continuation: true,
-    })
+    return this.execute(
+      async adapter => {
+        await adapter.cancelLogin(request.key)
+        await this.reply("已取消本次登录", true)
+      },
+      "取消失败：",
+      { quote: true, continuation: true },
+    )
   }
 
   List() {
@@ -198,7 +202,7 @@ export class TongCommand extends plugin {
         "#QQ登录：默认协议新建实例，扫码登录",
         "#QQ登录 Linux / Mac：指定协议扫码",
         "#QQ登录 QQ号/实例ID：恢复已有实例登录",
-        "#QQ登录QQ号:密码：私聊或终端密码登录",
+        "#QQ登录QQ号:密码：群聊、私聊或终端密码登录",
         "#QQ登录 Mac QQ号:密码：指定协议密码登录，也支持 Linux",
         "#Tong验证 [验证码/操作]：查看或提交当前验证",
         "#Tong取消登录：取消当前密码登录任务",
