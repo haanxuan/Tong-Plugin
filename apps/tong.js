@@ -14,7 +14,7 @@ export class TongCommand extends plugin {
       priority: 1,
       rule: [
         {
-          reg: /^#(?:QQ|Tong)登录(?:\s[\s\S]*|[0-9]+:[\s\S]*)?$/i,
+          reg: /^#(?:QQ|Tong)登录(?:\s[\s\S]*|[0-9]+[:：][\s\S]*)?$/i,
           fnc: "Login",
           get permission() {
             return ctx.config?.permission ?? defaults.permission
@@ -103,7 +103,7 @@ export class TongCommand extends plugin {
 
   Login() {
     const input = String(this.e.msg).replace(/^#(?:QQ|Tong)登录\s*/i, "")
-    const passwordLogin = input.includes(":")
+    const passwordLogin = input.includes(":") || input.includes("：")
     const request = loginRequest(this.e)
     if (!request) return true
     return this.execute(

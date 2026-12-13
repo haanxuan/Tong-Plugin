@@ -1526,6 +1526,12 @@ test("冒号密码参数保留原文，支持协议和别名，并校验空密�
   assert.equal(parsePasswordLogin("#QQ登录123456:secret").uin, "123456")
   assert.equal(parsePasswordLogin("#QQ登录 Mac 123456:PWD").protocol, "Mac")
   assert.equal(parsePasswordLogin("#QQ登录 123456:Mac").password, "Mac")
+  // 中文冒号与英文冒号等价。
+  assert.equal(parsePasswordLogin("#QQ登录 3802610587：wanderer0103").uin, "3802610587")
+  assert.equal(parsePasswordLogin("#QQ登录 3802610587：wanderer0103").password, "wanderer0103")
+  assert.equal(parsePasswordLogin("#QQ登录3802610587：wanderer0103").password, "wanderer0103")
+  assert.equal(parsePasswordLogin("#Tong登录 Mac 3802610587：wanderer0103").protocol, "Mac")
+  assert.throws(() => parsePasswordLogin("#QQ登录123456：a：b"), /格式/)
   assert.throws(() => parsePasswordLogin("#QQ登录123456:" + "中".repeat(86)), /UTF-8/)
   assert.throws(() => parsePasswordLogin("#QQ登录123456:bad\0password"), /空字符/)
   for (const input of [
@@ -1558,7 +1564,9 @@ test("统一登录指令按冒号分流，兼容紧贴账号、可选协议与�
   for (const [msg, protocol] of [
     ["#QQ登录123456:PWD", undefined],
     ["#QQ登录 123456:PWD", undefined],
-    ["#QQ登录 Mac 123456:PWD", "Mac"],
+    ["#QQ登录 123456：PWD", undefined],
+    ["#QQ登录123456：PWD", undefined],
+    ["#QQ登录 Mac 123456：PWD", "Mac"],
     ["#QQ登录 Linux 123456:PWD", "Linux"],
     ["#Tong登录123456:PWD", undefined],
   ]) {
@@ -1592,7 +1600,7 @@ test("统一登录指令按冒号分流，兼容紧贴账号、可选协议与�
     await command.Login()
     assert.equal(calls.length, count)
     assert.equal(replies.at(-1).quote, true)
-    assert.match(replies.at(-1).message, /英文冒号/)
+    assert.match(replies.at(-1).message, /冒号中英文均可/)
   }
 })
 

@@ -1,11 +1,14 @@
 import QRCode from "qrcode"
 
 export function parsePasswordLogin(text) {
-  const input = String(text).replace(/^#(?:QQ|Tong)登录\s*/i, "")
+  // 兼容中文冒号，统一按英文冒号解析。
+  const input = String(text)
+    .replace(/^#(?:QQ|Tong)登录\s*/i, "")
+    .replaceAll("：", ":")
   const match = input.match(
     /^(?:(Linux|Mac|macos|linux-x64-3\.2\.35-54395|macos-x64-7\.0\.3-54395)\s+)?([1-9][0-9]{3,9}):([^:]+)$/i,
   )
-  if (!match) throw new Error("格式：#QQ登录 [Linux/Mac] QQ号:密码（使用英文冒号分隔）")
+  if (!match) throw new Error("格式：#QQ登录 QQ号:密码")
   const [, protocol, uin, password] = match
   if (password.includes("\0") || Buffer.byteLength(password) > 256)
     throw new Error("QQ 密码必须为 1～256 个 UTF-8 字节且不含空字符")
