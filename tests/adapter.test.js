@@ -305,7 +305,7 @@ test("Ticket 服务地址默认值、规范化与非法输入校验", () => {
     ["captchaApiUrl", "ftp://ticket.example.com/", /http\/https/],
     ["captchaPageBase", "http://captcha.example.com/", /https/],
     ["captchaApiUrl", "https://user:pass@ticket.example.com/", /账号/],
-    ["captchaApiUrl", "https://ticket.example.com:8443/", /端口/],
+    ["captchaPageBase", "https://captcha.example.com:8443/", /端口/],
     ["captchaApiUrl", "https://ticket.example.com/?key=1", /查询参数/],
     ["captchaPageBase", "not-a-url", /完整 URL/],
     ["captchaPageBase", "https://captcha.example.com/#x", /片段/],
@@ -325,6 +325,15 @@ test("Ticket 服务地址默认值、规范化与非法输入校验", () => {
   assert.equal(
     validateConfig({ captchaApiUrl: "http://ticket.example.com/api" }).captchaApiUrl,
     "http://ticket.example.com/api/",
+  )
+  // 接口地址支持本地端口，验证页地址仍不允许端口。
+  assert.equal(
+    validateConfig({ captchaApiUrl: "http://127.0.0.1:58150/" }).captchaApiUrl,
+    "http://127.0.0.1:58150/",
+  )
+  assert.equal(
+    validateConfig({ captchaApiUrl: "http://127.0.0.1:58150/api" }).captchaApiUrl,
+    "http://127.0.0.1:58150/api/",
   )
 })
 

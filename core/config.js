@@ -106,11 +106,10 @@ export function validateConfig(input = {}) {
     throw new Error("Tong captchaTimeoutSeconds 必须是 10～300 的整数")
   if (!Number.isInteger(config.captchaRetry) || config.captchaRetry < 0 || config.captchaRetry > 10)
     throw new Error("Tong captchaRetry 必须是 0～10 的整数")
-  // 地址统一禁止账号、端口、查询串；验证页额外要求 https。
-  // Ticket 接口允许 http（如自建反代），验证页地址面向用户仍要求 https。
-  for (const [field, label, protocols] of [
-    ["captchaApiUrl", "Ticket 接口地址", ["http:", "https:"]],
-    ["captchaPageBase", "验证页地址", ["https:"]],
+  // Ticket 接口允许 http 与自定义端口（便于本地或自建服务）；验证页面向用户仍要求 https 标准端口。
+  for (const [field, label, protocols, allowPort] of [
+    ["captchaApiUrl", "Ticket 接口地址", ["http:", "https:"], true],
+    ["captchaPageBase", "验证页地址", ["https:"], false],
   ]) {
     if (typeof config[field] !== "string" || !config[field].trim())
       throw new Error(`Tong ${label}不能为空`)
@@ -125,8 +124,8 @@ export function validateConfig(input = {}) {
       throw new Error(
         `Tong ${label}必须是 ${protocols.map(protocol => protocol.replace(":", "")).join("/")} 地址且不能包含账号`,
       )
-    if (parsed.search || parsed.hash || parsed.port)
-      throw new Error(`Tong ${label}不能包含端口、查询参数或片段`)
+    if (parsed.search || parsed.hash) throw new Error(`Tong ${label}不能包含查询参数或片段`)
+    if (!allowPort && parsed.port) throw new Error(`Tong ${label}不能包含端口`)
     config[field] =
       parsed.origin + (parsed.pathname === "/" ? "/" : `${parsed.pathname.replace(/\/+$/, "")}/`)
   }

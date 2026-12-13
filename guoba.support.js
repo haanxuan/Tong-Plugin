@@ -91,7 +91,7 @@ export function supportGuoba() {
           label: "Ticket 接口地址",
           component: "Input",
           bottomHelpMessage:
-            "自动获取滑块 Ticket 的接口根地址，插件会追加 ?key=QQ号；支持 http/https，不能带端口、账号或查询参数",
+            "自动获取滑块 Ticket 的接口根地址，插件会追加 ?key=QQ号；支持 http/https 和端口，不能带账号或查询参数",
         },
         {
           field: "captchaPageBase",
