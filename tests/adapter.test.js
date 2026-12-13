@@ -302,7 +302,8 @@ test("Ticket 服务地址默认值、规范化与非法输入校验", () => {
   assert.equal(custom.captchaPageBase, "https://captcha.example.com/")
   for (const [field, value, pattern] of [
     ["captchaApiUrl", "", /不能为空/],
-    ["captchaApiUrl", "http://ticket.example.com/", /https/],
+    ["captchaApiUrl", "ftp://ticket.example.com/", /http\/https/],
+    ["captchaPageBase", "http://captcha.example.com/", /https/],
     ["captchaApiUrl", "https://user:pass@ticket.example.com/", /账号/],
     ["captchaApiUrl", "https://ticket.example.com:8443/", /端口/],
     ["captchaApiUrl", "https://ticket.example.com/?key=1", /查询参数/],
@@ -316,6 +317,15 @@ test("Ticket 服务地址默认值、规范化与非法输入校验", () => {
   })
   assert.equal(upper.captchaApiUrl, "https://captcha-nt-api.928100.xyz/")
   assert.equal(upper.captchaPageBase, "https://capnt.928100.xyz/")
+  // 接口地址允许 http，验证页地址仍限 https。
+  assert.equal(
+    validateConfig({ captchaApiUrl: "http://127.0.0.1" }).captchaApiUrl,
+    "http://127.0.0.1/",
+  )
+  assert.equal(
+    validateConfig({ captchaApiUrl: "http://ticket.example.com/api" }).captchaApiUrl,
+    "http://ticket.example.com/api/",
+  )
 })
 
 test("反向 WS 自动地址、路径前缀、HTTPS 和 Bearer 鉴权", () => {
