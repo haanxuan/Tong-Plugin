@@ -100,7 +100,7 @@ export async function verificationMessage(challenge, uin) {
     case "captcha": {
       const url = trustedUrl(challenge.url)
       if (!url) throw new Error("QQ 验证链接无效，请重新登录")
-      text = `请打开腾讯验证页完成滑块或点选：\n${url.href}\n提交结果：${command("ticket randstr")}，也可提交包含 ticket、randstr 的 JSON。\n无法获取结果时，可在 Tong.Bot 管理台完成本次验证。`
+      text = `请在手机上打开验证页完成滑块或点选：\n${url.href}\n验证通过会自动继续登录；仍被要求填写时，发送 ${command("ticket randstr")} 或包含 ticket、randstr 的 JSON。\n无法完成时，可在 Tong.Bot 管理台处理本次验证。`
       break
     }
     case "device_choice":
@@ -181,4 +181,45 @@ export async function verificationMessage(challenge, uin) {
       text = "当前验证步骤暂不支持，请在 Tong.Bot 管理台完成验证。"
   }
   return `${text}\n取消本次登录：#Tong取消登录`
+}
+
+// 第三方 Ticket 服务：GET ?key=<QQ号>，status "0" 表示空闲，成功后返回 ticket/randstr。
+export function captchaTicketUrl(challenge, uin, apiUrl = "https://captcha-nt-api.928100.xyz/") {
+  const url = trustedUrl(challenge?.url)
+  if (!url) throw new Error("QQ 验证链接无效，无法自动获取 Ticket")
+  const key = /^[1-9][0-9]{3,9}$/.test(String(uin)) ? String(uin) : url.searchParams.get("uin")
+  if (!/^[1-9][0-9]{3,9}$/.test(String(key)))
+    throw new Error("缺少有效的 QQ 号，无法自动获取 Ticket")
+  const base = new URL(apiUrl)
+  base.searchParams.set("key", String(key))
+  return base.href
+}
+
+export function captchaPageUrl(challenge, pageBase = "https://capnt.928100.xyz/") {
+  const url = trustedUrl(challenge?.url)
+  if (!url) throw new Error("QQ 验证链接无效，无法打开验证页")
+  // 交给 URL 规范化主机名，避免手填大写地址生成大小写混合的链接。
+  return `${new URL(pageBase).href}?${url.searchParams}`
+}
+
+export function captchaTicket(body) {
+  if (typeof body === "string") {
+    try {
+      body = JSON.parse(body)
+    } catch {
+      return null
+    }
+  }
+  const ticket = typeof body?.ticket === "string" ? body.ticket.trim() : ""
+  const randstr = typeof body?.randstr === "string" ? body.randstr.trim() : ""
+  if (!ticket || ticket.length > 8192 || ticket.startsWith("terror_")) return null
+  if (!randstr || randstr.length > 256) return null
+  if (body.status !== undefined && String(body.status) !== "" && String(body.status) !== "0")
+    return null
+  return { ticket, randstr }
+}
+
+export function captchaAutoMessage(challenge, uin, pageBase) {
+  // 自动模式只回链接，减少无关文字。
+  return captchaPageUrl(challenge, pageBase)
 }

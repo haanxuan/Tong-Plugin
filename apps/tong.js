@@ -104,8 +104,6 @@ export class TongCommand extends plugin {
   Login() {
     const input = String(this.e.msg).replace(/^#(?:QQ|Tong)登录\s*/i, "")
     const passwordLogin = input.includes(":")
-    if (passwordLogin && this.privateLogin())
-      return this.reply("密码登录和验证请私聊机器人或在本机终端操作", false)
     const request = loginRequest(this.e)
     if (!request) return true
     return this.execute(
@@ -137,12 +135,7 @@ export class TongCommand extends plugin {
     )
   }
 
-  privateLogin() {
-    return this.e.isGroup || (this.e.group_id !== undefined && this.e.group_id !== null)
-  }
-
   Verify() {
-    if (this.privateLogin()) return this.reply("密码登录和验证请私聊机器人或在本机终端操作", false)
     const request = loginRequest(this.e)
     if (!request) return true
     return this.execute(
@@ -158,7 +151,6 @@ export class TongCommand extends plugin {
   }
 
   CancelLogin() {
-    if (this.privateLogin()) return this.reply("密码登录和验证请私聊机器人或在本机终端操作", false)
     const request = loginRequest(this.e)
     if (!request) return true
     return this.execute(adapter => adapter.cancelLogin(request.key), "取消失败：", {

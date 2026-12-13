@@ -289,6 +289,35 @@ test("配置兼容旧 YAML，默认 Linux 与嵌套 OneBot 默认值", () => {
   assert.throws(() => validateConfig({ oneBot: { reconnectSeconds: 0 } }), /reconnectSeconds/)
 })
 
+test("Ticket 服务地址默认值、规范化与非法输入校验", () => {
+  const defaults = validateConfig({})
+  assert.equal(defaults.captchaApiUrl, "https://captcha-nt-api.928100.xyz/")
+  assert.equal(defaults.captchaPageBase, "https://capnt.928100.xyz/")
+  assert.equal(defaults.captchaAuto, true)
+  const custom = validateConfig({
+    captchaApiUrl: "https://ticket.example.com/api",
+    captchaPageBase: "https://captcha.example.com/",
+  })
+  assert.equal(custom.captchaApiUrl, "https://ticket.example.com/api/")
+  assert.equal(custom.captchaPageBase, "https://captcha.example.com/")
+  for (const [field, value, pattern] of [
+    ["captchaApiUrl", "", /不能为空/],
+    ["captchaApiUrl", "http://ticket.example.com/", /https/],
+    ["captchaApiUrl", "https://user:pass@ticket.example.com/", /账号/],
+    ["captchaApiUrl", "https://ticket.example.com:8443/", /端口/],
+    ["captchaApiUrl", "https://ticket.example.com/?key=1", /查询参数/],
+    ["captchaPageBase", "not-a-url", /完整 URL/],
+    ["captchaPageBase", "https://captcha.example.com/#x", /片段/],
+  ])
+    assert.throws(() => validateConfig({ [field]: value }), pattern)
+  const upper = validateConfig({
+    captchaApiUrl: "https://CAPTCHA-NT-API.928100.xyz",
+    captchaPageBase: "https://CapNT.928100.xyz/",
+  })
+  assert.equal(upper.captchaApiUrl, "https://captcha-nt-api.928100.xyz/")
+  assert.equal(upper.captchaPageBase, "https://capnt.928100.xyz/")
+})
+
 test("反向 WS 自动地址、路径前缀、HTTPS 和 Bearer 鉴权", () => {
   assert.equal(connectionSettings(validateConfig()).url, "ws://127.0.0.1:2536/OneBotv11")
   const secure = connectionSettings(validateConfig(), {
@@ -1458,15 +1487,13 @@ test("密码指令保留密码中的空格，回复不引用原命令，群聊�
     group_id: 12345,
     msg: "#QQ登录 Mac 123456:has spaces",
   }
-  await command.Login()
-  assert.equal(state.passwordStarts, 0)
-  assert.equal(state.creates, 0)
-  delete command.e.group_id
   state.onPassword = (row, body) => {
     assert.equal(body.password, "has spaces")
     Object.assign(row, { online: true, uin: 123456, state: "online" })
   }
   await command.Login()
+  assert.equal(state.passwordStarts, 1)
+  assert.equal(state.creates, 1)
   assert.equal(state.instances[0].profile, profiles.Mac)
   assert.ok(replies.every(reply => reply.quote === false))
   assert.ok(replies.every(reply => !String(reply.message).includes("has spaces")))
@@ -1812,4 +1839,114 @@ test("已有无票据扫码实例失效清理后，按原 QQ 目标重试能创�
   assert.equal(state.creates, 1)
   assert.equal(state.starts, 2)
   assert.equal(state.instances[0].uin, 123456)
+})
+
+test("滑块默认自动查询 Ticket，成功后自动提交并继续登录", async t => {
+  const { adapter, state } = await fixture(t, {
+    captchaApiUrl: "https://ticket.example.com/api/",
+    captchaPageBase: "https://captcha.example.com/",
+  })
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  const url = "https://ti.qq.com/safe/tools/captcha/sms-verify-login?aid=2033523867&uin=123456"
+  state.onPassword = row => {
+    row.state = "waiting-for-captcha"
+    state.challenge = challenge("captcha", { url })
+  }
+  const queried = []
+  const fetch = t.mock.fn(async ticketUrl => {
+    queried.push(ticketUrl)
+    const body =
+      queried.length < 2
+        ? { status: "1" }
+        : { status: "0", ticket: "auto-ticket", randstr: "auto-randstr" }
+    return { ok: true, json: async () => body }
+  })
+  adapter.fetch = fetch
+  const messages = []
+  const login = adapter.login(passwordRequest, message => {
+    messages.push(message)
+    if (message === "https://captcha.example.com/?aid=2033523867&uin=123456") ready()
+  })
+  await prompted
+  state.onVerify = answer => {
+    assert.deepEqual(answer, { kind: "captcha", ticket: "auto-ticket", randstr: "auto-randstr" })
+    Object.assign(state.instances[0], { online: true, uin: 123456, state: "online" })
+  }
+  await login
+  assert.ok(queried.length >= 2)
+  assert.equal(queried[0], "https://ticket.example.com/api/?key=123456")
+  // 自动模式只回链接，不带多余说明。
+  assert.equal(messages[0], "https://captcha.example.com/?aid=2033523867&uin=123456")
+  assert.ok(messages.every(message => !String(message).includes("自动获取 Ticket 中")))
+  assert.equal(fetch.mock.callCount(), queried.length)
+  assert.ok(
+    messages.some(message =>
+      String(message).includes("https://captcha.example.com/?aid=2033523867&uin=123456"),
+    ),
+  )
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
+})
+
+test("自动 Ticket 接口失败后回退手动验证提示，登录任务不中断", async t => {
+  const { adapter, state } = await fixture(t, {
+    captchaRetry: 1,
+    captchaTimeoutSeconds: 10,
+    loginTimeoutSeconds: 8,
+  })
+  const url = "https://ti.qq.com/safe/tools/captcha/sms-verify-login?aid=1&uin=123456"
+  state.onPassword = row => {
+    row.state = "waiting-for-captcha"
+    state.challenge = challenge("captcha", { url })
+  }
+  adapter.fetch = async () => {
+    throw new Error("网络不可达")
+  }
+  const messages = []
+  const login = adapter.login(passwordRequest, message => messages.push(message))
+  const until = async condition => {
+    const deadline = Date.now() + 5000
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error("等待回退提示超时")
+      await delay(20)
+    }
+  }
+  await until(() => messages.some(message => String(message).includes("请手动完成验证")))
+  assert.equal(
+    adapter.captchaFallback(adapter.loginTasks.get(passwordRequest.key)),
+    "自动获取 Ticket 失败（网络不可达），请手动完成验证。",
+  )
+  state.onVerify = answer => {
+    assert.deepEqual(answer, { kind: "captcha", ticket: "manual", randstr: "manual-r" })
+    Object.assign(state.instances[0], { online: true, uin: 123456 })
+  }
+  await adapter.verifyLogin(passwordRequest.key, "manual manual-r", () => {})
+  await login
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
+})
+
+test("自动 Ticket 可关闭，关闭后仍走手动验证提示", async t => {
+  const { adapter, state } = await fixture(t, { captchaAuto: false })
+  state.onPassword = row => {
+    row.state = "waiting-for-captcha"
+    state.challenge = challenge("captcha", {
+      url: "https://ti.qq.com/safe/tools/captcha/sms-verify-login?aid=2033523867&uin=123456",
+    })
+  }
+  let ready
+  const prompted = new Promise(resolve => {
+    ready = resolve
+  })
+  const messages = []
+  const login = adapter.login(passwordRequest, message => {
+    messages.push(message)
+    ready()
+  })
+  await prompted
+  assert.match(String(messages[0]), /提交结果|ticket randstr/)
+  assert.ok(!messages.some(message => String(message).includes("自动获取 Ticket")))
+  Object.assign(state.instances[0], { online: true, uin: 123456 })
+  await login
 })

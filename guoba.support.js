@@ -67,6 +67,40 @@ export function supportGuoba() {
           componentProps: { min: 1, max: 3600, precision: 0 },
         },
         {
+          field: "captchaAuto",
+          label: "自动获取滑块 Ticket",
+          component: "Switch",
+          bottomHelpMessage:
+            "默认通过第三方 Ticket 服务自动获取；接口不可用时自动回退为手动提交 ticket/randstr",
+        },
+        {
+          field: "captchaTimeoutSeconds",
+          label: "自动 Ticket 等待时间（秒）",
+          component: "InputNumber",
+          componentProps: { min: 10, max: 300, precision: 0 },
+          bottomHelpMessage: "仅在自动获取开启时生效",
+        },
+        {
+          field: "captchaRetry",
+          label: "自动 Ticket 网络失败重试次数",
+          component: "InputNumber",
+          componentProps: { min: 0, max: 10, precision: 0 },
+        },
+        {
+          field: "captchaApiUrl",
+          label: "Ticket 接口地址",
+          component: "Input",
+          bottomHelpMessage:
+            "自动获取滑块 Ticket 的接口根地址，插件会追加 ?key=QQ号；需 https，不能带端口、账号或查询参数",
+        },
+        {
+          field: "captchaPageBase",
+          label: "Ticket 验证页地址",
+          component: "Input",
+          bottomHelpMessage:
+            "发给用户完成的验证页根地址，插件会追加原验证链接的参数；需 https，不能带端口、账号或查询参数",
+        },
+        {
           field: "oneBot.url",
           label: "全局 OneBot 反向 WS 地址",
           component: "Input",

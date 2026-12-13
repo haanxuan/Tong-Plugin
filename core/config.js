@@ -22,6 +22,13 @@ export const defaults = {
   loginTimeoutSeconds: 180,
   pollIntervalMs: 2000,
   ignoreSelf: true,
+  // 默认自动通过第三方服务获取滑块 Ticket，失败时回退手动提交。
+  captchaAuto: true,
+  captchaTimeoutSeconds: 90,
+  captchaRetry: 2,
+  // 自动 Ticket 接口与验证页；可换第三方服务，需为 https 根地址。
+  captchaApiUrl: "https://captcha-nt-api.928100.xyz/",
+  captchaPageBase: "https://CapNT.928100.xyz/",
   // 留空可管理全部账号；填写实例 ID 仅限制插件指令操作范围，不限制全局 WS。
   instanceIds: [],
   oneBot: {
@@ -75,7 +82,7 @@ export function validateConfig(input = {}) {
   resolveProtocol(config.defaultProtocol)
   for (const field of ["username", "password"])
     if (typeof config[field] !== "string") throw new Error(`Tong ${field} 必须为字符串`)
-  for (const field of ["enabled", "ignoreSelf"])
+  for (const field of ["enabled", "ignoreSelf", "captchaAuto"])
     if (typeof config[field] !== "boolean") throw new Error(`Tong ${field} 必须为布尔值`)
   for (const field of [
     "requestTimeoutMs",
@@ -91,6 +98,35 @@ export function validateConfig(input = {}) {
     config.loginTimeoutSeconds > 3600
   )
     throw new Error("Tong loginTimeoutSeconds 必须是 1～3600 的整数")
+  if (
+    !Number.isInteger(config.captchaTimeoutSeconds) ||
+    config.captchaTimeoutSeconds < 10 ||
+    config.captchaTimeoutSeconds > 300
+  )
+    throw new Error("Tong captchaTimeoutSeconds 必须是 10～300 的整数")
+  if (!Number.isInteger(config.captchaRetry) || config.captchaRetry < 0 || config.captchaRetry > 10)
+    throw new Error("Tong captchaRetry 必须是 0～10 的整数")
+  // Ticket 服务地址必须是无账号、无端口、无查询串的 https 根地址。
+  for (const [field, label] of [
+    ["captchaApiUrl", "Ticket 接口地址"],
+    ["captchaPageBase", "验证页地址"],
+  ]) {
+    if (typeof config[field] !== "string" || !config[field].trim())
+      throw new Error(`Tong ${label}不能为空`)
+    const value = config[field].trim()
+    let parsed
+    try {
+      parsed = new URL(value)
+    } catch {
+      throw new Error(`Tong ${label}必须是完整 URL`)
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password)
+      throw new Error(`Tong ${label}必须是 https 地址且不能包含账号`)
+    if (parsed.search || parsed.hash || parsed.port)
+      throw new Error(`Tong ${label}不能包含端口、查询参数或片段`)
+    config[field] =
+      parsed.origin + (parsed.pathname === "/" ? "/" : `${parsed.pathname.replace(/\/+$/, "")}/`)
+  }
   if (!["master", "owner", "admin", "all"].includes(config.permission))
     throw new Error("Tong permission 无效")
   if (

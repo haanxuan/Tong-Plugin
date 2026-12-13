@@ -1,6 +1,13 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { verificationAnswer, verificationMessage } from "../core/verification.js"
+import {
+  verificationAnswer,
+  verificationMessage,
+  captchaTicketUrl,
+  captchaPageUrl,
+  captchaTicket,
+  captchaAutoMessage,
+} from "../core/verification.js"
 
 const challenge = (kind, fields = {}) => ({ kind, id: "challenge-id", expiresAt: 10000, ...fields })
 
@@ -84,4 +91,80 @@ test("主动短信提示保留原始内容和号码，无效内容只提示切�
   )
   assert.match(invalid, /信息不完整/)
   assert.ok(!invalid.includes("hidden"))
+})
+
+test("滑块 Ticket 接口与验证页沿用发起验证的参数，并拒绝危险输入", () => {
+  const url =
+    "https://ti.qq.com/safe/tools/captcha/sms-verify-login?aid=2033523867&login_appid=1600001602&sid=2532411641205497432&uin=12345"
+  const current = challenge("captcha", { url })
+  assert.equal(captchaTicketUrl(current, "123456"), "https://captcha-nt-api.928100.xyz/?key=123456")
+  assert.equal(captchaTicketUrl(current, ""), "https://captcha-nt-api.928100.xyz/?key=12345")
+  assert.equal(
+    captchaPageUrl(current),
+    "https://capnt.928100.xyz/?aid=2033523867&login_appid=1600001602&sid=2532411641205497432&uin=12345",
+  )
+  for (const bad of [
+    "http://ti.qq.com/x?a=1",
+    "https://evil.example/x?a=1",
+    "https://user@ti.qq.com/",
+  ])
+    assert.throws(() => captchaTicketUrl(challenge("captcha", { url: bad }), "123456"), /链接无效/)
+})
+
+test("Ticket 接口与验证页地址可替换为自定义服务", () => {
+  const current = challenge("captcha", {
+    url: "https://ti.qq.com/safe/tools/captcha/sms-verify-login?aid=1&uin=123456",
+  })
+  assert.equal(
+    captchaTicketUrl(current, "123456", "https://ticket.example.com/api/"),
+    "https://ticket.example.com/api/?key=123456",
+  )
+  assert.equal(
+    captchaPageUrl(current, "https://captcha.example.com/"),
+    "https://captcha.example.com/?aid=1&uin=123456",
+  )
+  assert.match(
+    captchaAutoMessage(current, "123456", "https://captcha.example.com/"),
+    /https:\/\/captcha\.example\.com\/\?aid=1&uin=123456/,
+  )
+  // 手填大写地址也规范化为小写，不影响生成与匹配。
+  assert.equal(
+    captchaPageUrl(current, "https://CapNT.928100.xyz/"),
+    "https://capnt.928100.xyz/?aid=1&uin=123456",
+  )
+  assert.equal(
+    captchaTicketUrl(current, "123456", "https://CAPTCHA-NT-API.928100.xyz/"),
+    "https://captcha-nt-api.928100.xyz/?key=123456",
+  )
+})
+
+test("只接受带 status 0 的完整 ticket/randstr，忽略其他状态与异常结果", () => {
+  assert.deepEqual(captchaTicket({ status: "0", ticket: "t", randstr: "r" }), {
+    ticket: "t",
+    randstr: "r",
+  })
+  assert.deepEqual(captchaTicket('{"status":0,"ticket":"t","randstr":"r"}'), {
+    ticket: "t",
+    randstr: "r",
+  })
+  for (const bad of [
+    { status: "1", ticket: "t", randstr: "r" },
+    { status: "0", ticket: "terror_x", randstr: "r" },
+    { status: "0", ticket: "t", randstr: "" },
+    { status: "0", ticket: "", randstr: "r" },
+    "not json",
+    null,
+  ])
+    assert.equal(captchaTicket(bad), null)
+})
+
+test("自动 Ticket 提示使用验证页链接，手动模式提示仍可用", async () => {
+  const current = challenge("captcha", {
+    url: "https://ti.qq.com/safe/tools/captcha/sms-verify-login?aid=1&uin=123456",
+  })
+  // 自动模式只发链接，不带说明文字。
+  assert.equal(captchaAutoMessage(current, "123456"), "https://capnt.928100.xyz/?aid=1&uin=123456")
+  const manual = await verificationMessage(current, "123456")
+  assert.match(manual, /#Tong验证 ticket randstr/)
+  assert.match(manual, /取消本次登录/)
 })

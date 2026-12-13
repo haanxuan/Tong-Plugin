@@ -2,7 +2,13 @@ import { createHash } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import TongApi from "../core/api.js"
 import { resolveProtocol } from "../core/config.js"
-import { verificationAnswer, verificationMessage } from "../core/verification.js"
+import {
+  verificationAnswer,
+  verificationMessage,
+  captchaTicketUrl,
+  captchaTicket,
+  captchaAutoMessage,
+} from "../core/verification.js"
 import {
   connectionSettings,
   connectionFingerprint,
@@ -30,6 +36,7 @@ export default class TongAdapter {
   instanceLocks = new Set()
   verifications = new Map()
   connectionTasks = new Map()
+
   connectionCache = new Map()
   syncErrors = new Map()
 
@@ -37,6 +44,8 @@ export default class TongAdapter {
     this.config = config
     this.host = host
     this.server = server
+    // 自动 Ticket 查询使用全局 fetch；实例属性便于测试替换。
+    this.fetch = globalThis.fetch
   }
   log(level, message) {
     this.host.makeLog(level, message, "Tong")
@@ -266,6 +275,7 @@ export default class TongAdapter {
       passwordLogin: password !== undefined,
       controller,
       signal: AbortSignal.any([this.controller.signal, controller.signal]),
+      key,
       send,
       busy: false,
       submittedId: null,
@@ -325,9 +335,18 @@ export default class TongAdapter {
           return this.restartLogin(request, send, session)
         if (challenge) {
           if (challenge.expiresAt <= Date.now()) return this.restartLogin(request, send, session)
-          message = await verificationMessage(challenge, session.uin)
           session.challengeId = challenge.id
           session.challengeExpiresAt = challenge.expiresAt
+          if (challenge.kind === "captcha" && this.config.captchaAuto && !session.captcha?.error) {
+            const running = session.captcha?.id === challenge.id
+            message = captchaAutoMessage(challenge, session.uin, this.config.captchaPageBase)
+            // 轮询中只重发链接；尚未轮询时由本条回复给出链接，轮询不再重复推送。
+            if (!running) this.watchCaptcha(session, challenge, signal, { notify: false })
+          } else {
+            const fallback = this.captchaFallback(session)
+            message = await verificationMessage(challenge, session.uin)
+            if (fallback) message = `${fallback}\n${message}`
+          }
         }
       }
       if (
@@ -350,6 +369,84 @@ export default class TongAdapter {
     return send(message)
   }
 
+  // 登录任务内查询第三方 Ticket：确认接口空闲后提示验证页，再用 ticket/randstr 自动提交。
+  watchCaptcha(session, challenge, signal, { notify = true } = {}) {
+    if (!this.config.captchaAuto || session.captcha?.id === challenge.id) return
+    let ticketUrl
+    try {
+      ticketUrl = captchaTicketUrl(challenge, session.uin, this.config.captchaApiUrl)
+    } catch (err) {
+      // 拿不到有效勾选链接时放弃自动获取，保留手动提交路径。
+      session.captcha = { id: challenge.id, error: err.message }
+      return
+    }
+    const task = { id: challenge.id, error: "", promise: null }
+    session.captcha = task
+    task.promise = (async () => {
+      let failures = 0
+      let pending = notify
+      const deadline = Math.min(
+        challenge.expiresAt || Infinity,
+        Date.now() + this.config.captchaTimeoutSeconds * 1000,
+      )
+      while (Date.now() < deadline && session.captcha === task) {
+        let body
+        try {
+          const response = await this.fetch(ticketUrl, {
+            signal: AbortSignal.any([signal, AbortSignal.timeout(10000)].filter(Boolean)),
+            redirect: "error",
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          body = await response.json()
+          failures = 0
+        } catch (err) {
+          if (signal.aborted) throw new DOMException("登录任务已结束", "AbortError")
+          if (++failures > this.config.captchaRetry) {
+            task.error = err.message
+            try {
+              const manual = await verificationMessage(challenge, session.uin)
+              await session.send(
+                `${`自动获取 Ticket 失败（${err.message}），请手动完成验证。`}\n${manual}`,
+              )
+            } catch {}
+            return
+          }
+          await delay(1000, undefined, { signal }).catch(() => {})
+          continue
+        }
+        const answer = captchaTicket(body)
+        if (answer) {
+          if (pending) {
+            pending = false
+            await session.send(
+              captchaAutoMessage(challenge, session.uin, this.config.captchaPageBase),
+            )
+          }
+          if (session.captcha === task)
+            await this.verifyLogin(session.key, `${answer.ticket} ${answer.randstr}`, session.send)
+          return
+        }
+        // status "0" 表示当前空闲，此时再让用户打开验证页。
+        if (pending) {
+          pending = false
+          await session.send(
+            captchaAutoMessage(challenge, session.uin, this.config.captchaPageBase),
+          )
+        }
+        await delay(Math.max(500, Math.min(2000, this.config.pollIntervalMs / 2)), undefined, {
+          signal,
+        }).catch(() => {})
+      }
+    })().catch(err => {
+      if (err.name !== "AbortError") task.error = err.message
+    })
+  }
+
+  captchaFallback(session) {
+    const error = session.captcha?.error
+    session.captcha = null
+    return error ? `自动获取 Ticket 失败（${error}），请手动完成验证。` : ""
+  }
   async restartLogin(request, send, session, same = true) {
     session.restarting = true
     session.controller.abort(new DOMException("旧登录任务已结束，正在重新开始", "AbortError"))
@@ -480,11 +577,18 @@ export default class TongAdapter {
           if (row.state?.startsWith("waiting-for-")) {
             const { challenge } = await this.api.verification(instanceId, signal)
             if (challenge && challenge.id !== challengeId && challenge.expiresAt > Date.now()) {
-              const message = await verificationMessage(challenge, uin)
               session.challengeId = challenge.id
               session.challengeExpiresAt = challenge.expiresAt
+              if (challenge.kind === "captcha" && this.config.captchaAuto) {
+                // 自动模式只拉起轮询，由轮询任务统一发验证页与提交结果。
+                this.watchCaptcha(session, challenge, signal)
+                challengeId = challenge.id
+                continue
+              }
+              const fallback = this.captchaFallback(session)
+              const message = await verificationMessage(challenge, uin)
               signal.throwIfAborted()
-              await send(message)
+              await send(fallback ? `${fallback}\n${message}` : message)
               challengeId = challenge.id
             }
           }
