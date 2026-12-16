@@ -1,5 +1,7 @@
 import { defaults, loadConfig, saveConfig } from "./core/config.js"
 
+const group = label => ({ component: "SOFT_GROUP_BEGIN", label })
+
 export function supportGuoba() {
   return {
     pluginInfo: {
@@ -12,6 +14,7 @@ export function supportGuoba() {
     },
     configInfo: {
       schemas: [
+        group("基础设置"),
         { field: "enabled", label: "启用适配器", component: "Switch" },
         {
           field: "baseUrl",
@@ -27,6 +30,7 @@ export function supportGuoba() {
           componentProps: { type: "password", autocomplete: "new-password" },
           bottomHelpMessage: "不回显已保存密码；留空保留。清空请编辑 config/Tong.yaml",
         },
+        group("账号登录"),
         {
           field: "defaultProtocol",
           label: "默认登录协议",
@@ -51,7 +55,6 @@ export function supportGuoba() {
             ],
           },
         },
-        { field: "ignoreSelf", label: "忽略自身消息", component: "Switch" },
         {
           field: "instanceIds",
           label: "接入实例 ID",
@@ -66,12 +69,20 @@ export function supportGuoba() {
           component: "InputNumber",
           componentProps: { min: 1, max: 3600, precision: 0 },
         },
+        group("滑块验证与 Ticket"),
         {
           field: "captchaAuto",
           label: "自动获取滑块 Ticket",
           component: "Switch",
           bottomHelpMessage:
             "默认通过第三方 Ticket 服务自动获取；接口不可用时自动回退为手动提交 ticket/randstr",
+        },
+        {
+          field: "captchaPollIntervalMs",
+          label: "自动 Ticket 轮询间隔（毫秒）",
+          component: "InputNumber",
+          componentProps: { min: 100, max: 3600000, precision: 0 },
+          bottomHelpMessage: "默认 2500 毫秒（2.5 秒）；仅影响自动 Ticket 查询与网络失败重试，不影响 QQ 登录状态轮询",
         },
         {
           field: "captchaTimeoutSeconds",
@@ -100,6 +111,7 @@ export function supportGuoba() {
           bottomHelpMessage:
             "发给用户完成的验证页根地址，插件会追加原验证链接的参数；需 https，不能带端口、账号或查询参数",
         },
+        group("OneBot 连接"),
         {
           field: "oneBot.url",
           label: "全局 OneBot 反向 WS 地址",
@@ -120,17 +132,71 @@ export function supportGuoba() {
           component: "Input",
           bottomHelpMessage: "默认 Yunzai-Tong；插件仅维护 Tong.Bot 的同名全局反向 WS 连接",
         },
+        { field: "ignoreSelf", label: "忽略自身消息", component: "Switch" },
+        group("网页登录"),
+        {
+          field: "webLogin.enabled",
+          label: "启用网页登录服务",
+          component: "Switch",
+          bottomHelpMessage: "开启后在下方配置的独立监听地址与端口提供网页扫码/密码登录入口；保存后自动生效",
+        },
+        {
+          field: "webLogin.host",
+          label: "网页登录监听地址",
+          component: "Input",
+          bottomHelpMessage: "默认 127.0.0.1（仅本机访问）；对外开放请设为 0.0.0.0 并建议设置访问口令",
+        },
+        {
+          field: "webLogin.port",
+          label: "网页登录监听端口",
+          component: "InputNumber",
+          componentProps: { min: 1, max: 65535, precision: 0 },
+          bottomHelpMessage: "默认 8087；独立于 Yunzai 与 Tong.Bot 端口",
+        },
+        {
+          field: "webLogin.accessToken",
+          label: "网页登录访问口令",
+          component: "Input",
+          componentProps: { type: "password", autocomplete: "new-password" },
+          bottomHelpMessage: "可选；不回显已保存口令，留空保留。清空请编辑 config/Tong.yaml",
+        },
+        {
+          field: "webLogin.allowedOrigins",
+          label: "网页登录允许跨域来源",
+          component: "GTags",
+          componentProps: { allowAdd: true, allowDel: true },
+          bottomHelpMessage: "仅外置静态前端跨域调用 API 时需要，如 https://login.example.com 或 *；内置页面同源访问无需填写",
+        },
+        {
+          field: "webLogin.sessionTtlSeconds",
+          label: "网页登录会话有效期（秒）",
+          component: "InputNumber",
+          componentProps: { min: 60, max: 86400, precision: 0 },
+          bottomHelpMessage: "默认 900 秒；未完成登录的会话超时后自动取消",
+        },
+        {
+          field: "webLogin.maxSessions",
+          label: "网页登录最大会话数",
+          component: "InputNumber",
+          componentProps: { min: 1, max: 200, precision: 0 },
+          bottomHelpMessage: "默认 20；包含仍在保留期内的已结束会话",
+        },
       ],
       async getConfigData() {
         const config = await loadConfig()
-        return { ...config, password: "", oneBot: { ...config.oneBot, accessToken: "" } }
+        return {
+          ...config,
+          password: "",
+          oneBot: { ...config.oneBot, accessToken: "" },
+          webLogin: { ...config.webLogin, accessToken: "" },
+        }
       },
       async setConfigData(data, { Result }) {
         try {
           const config = { ...(await loadConfig()) }
           for (const key of Object.keys(defaults)) {
             if (!Object.hasOwn(data, key)) continue
-            if (key === "oneBot") continue
+            if (key === "oneBot" || key === "webLogin") continue
             if (key === "password" && !data.password) continue
             config[key] = data[key]
           }
@@ -139,6 +205,12 @@ export function supportGuoba() {
             const value = data[`oneBot.${key}`] ?? data.oneBot?.[key]
             if (value === undefined || (key === "accessToken" && !value)) continue
             config.oneBot[key] = value
+          }
+          config.webLogin = { ...config.webLogin }
+          for (const key of Object.keys(defaults.webLogin)) {
+            const value = data[`webLogin.${key}`] ?? data.webLogin?.[key]
+            if (value === undefined || (key === "accessToken" && !value)) continue
+            config.webLogin[key] = value
           }
           await saveConfig(config)
           return Result.ok({}, "Tong 配置 已保存")

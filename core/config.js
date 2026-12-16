@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto"
 import { watchFile, unwatchFile } from "node:fs"
 import fs from "node:fs/promises"
+import { isIP } from "node:net"
 import path from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import YAML from "yaml"
 
 export const profiles = {
@@ -25,6 +27,8 @@ export const defaults = {
   // 默认自动通过第三方服务获取滑块 Ticket，失败时回退手动提交。
   captchaAuto: true,
   captchaTimeoutSeconds: 90,
+  // 自动 Ticket 查询独立于 QQ 登录状态轮询，默认每 2.5 秒查询一次。
+  captchaPollIntervalMs: 2500,
   captchaRetry: 2,
   // 自动 Ticket 接口与验证页；可换第三方服务，需为 https 根地址。
   captchaApiUrl: "https://captcha-nt-api.928100.xyz/",
@@ -41,6 +45,16 @@ export const defaults = {
     requestTimeoutSeconds: 45,
     connectTimeoutSeconds: 45,
   },
+  webLogin: {
+    // 独立监听地址与端口，用于提供网页扫码/密码登录页面及 API。
+    enabled: false,
+    host: "127.0.0.1",
+    port: 8087,
+    accessToken: "",
+    allowedOrigins: [],
+    sessionTtlSeconds: 900,
+    maxSessions: 20,
+  },
 }
 
 export const configPath = path.resolve("config/Tong.yaml")
@@ -56,6 +70,61 @@ export function resolveProtocol(value) {
       return profile
   throw new Error("协议无效，请使用 Linux、Mac 或对应的完整 profile")
 }
+export function validateWebLoginConfig(input = {}) {
+  if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input)))
+    throw new Error("Tong webLogin 必须是对象")
+  const web = { ...defaults.webLogin, ...input }
+  if (typeof web.enabled !== "boolean") throw new Error("Tong webLogin.enabled 必须为布尔值")
+  if (typeof web.host !== "string") throw new Error("Tong webLogin.host 必须为字符串")
+  let host = web.host.trim()
+  if (/^\[[^\]]+\]$/.test(host)) host = host.slice(1, -1)
+  if (
+    !host ||
+    /[\s/?#@\x00-\x1f\x7f[\]]/.test(host) ||
+    (host.includes(":") && !isIP(host))
+  )
+    throw new Error("Tong webLogin.host 必须是有效的主机名或 IP 地址，不能包含端口或路径")
+  web.host = host
+  for (const [field, min, max] of [
+    ["port", 1, 65535],
+    ["sessionTtlSeconds", 60, 86400],
+    ["maxSessions", 1, 200],
+  ])
+    if (!Number.isInteger(web[field]) || web[field] < min || web[field] > max)
+      throw new Error(`Tong webLogin.${field} 必须是 ${min}～${max} 的整数`)
+  if (typeof web.accessToken !== "string") throw new Error("Tong webLogin.accessToken 必须为字符串")
+  if (web.accessToken && (!/^[\x21-\x7e]+$/.test(web.accessToken) || web.accessToken.length > 256))
+    throw new Error("Tong webLogin.accessToken 只能包含无空格的可见 ASCII 字符，最长 256 字符")
+  if (!Array.isArray(web.allowedOrigins))
+    throw new Error("Tong webLogin.allowedOrigins 必须是来源地址列表")
+  web.allowedOrigins = [
+    ...new Set(
+      web.allowedOrigins.map(item => {
+        if (typeof item !== "string" || !item.trim())
+          throw new Error("Tong webLogin.allowedOrigins 只能包含非空来源地址")
+        const value = item.trim()
+        if (value === "*") return "*"
+        let parsed
+        try {
+          parsed = new URL(value)
+        } catch {
+          throw new Error("Tong webLogin.allowedOrigins 必须填写完整的 HTTP(S) 来源地址")
+        }
+        if (
+          !["http:", "https:"].includes(parsed.protocol) ||
+          parsed.username ||
+          parsed.password ||
+          parsed.pathname !== "/" ||
+          parsed.search ||
+          parsed.hash
+        )
+          throw new Error("Tong webLogin.allowedOrigins 只接受协议、域名和端口，不能包含路径或参数")
+        return parsed.origin
+      }),
+    ),
+  ]
+  return web
+}
 
 export function validateConfig(input = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input))
@@ -67,6 +136,7 @@ export function validateConfig(input = {}) {
   )
     throw new Error("Tong oneBot 必须是对象")
   config.oneBot = { ...defaults.oneBot, ...input.oneBot }
+  config.webLogin = validateWebLoginConfig(input.webLogin)
   config.baseUrl = String(config.baseUrl).trim()
   if (!/^https?:\/\//i.test(config.baseUrl)) config.baseUrl = `http://${config.baseUrl}`
   const url = new URL(config.baseUrl)
@@ -89,6 +159,7 @@ export function validateConfig(input = {}) {
     "reconnectIntervalMs",
     "syncIntervalMs",
     "pollIntervalMs",
+    "captchaPollIntervalMs",
   ])
     if (!Number.isInteger(config[field]) || config[field] < 100 || config[field] > 3600000)
       throw new Error(`Tong ${field} 必须是 100～3600000 的整数`)
@@ -175,37 +246,103 @@ export function validateConfig(input = {}) {
   return config
 }
 
-async function readConfig(file) {
-  const source = await fs.readFile(file, "utf8")
-  let input
-  try {
-    input = YAML.parse(source)
-  } catch {
-    // 不把解析器附带的配置原文写入日志，避免泄露管理密码。
-    throw new Error("Tong 配置 YAML 格式错误")
+// 串行处理同一文件的补齐写回和主动保存，避免两者互相覆盖。
+const fileQueues = new Map()
+function withConfigFile(file, action) {
+  const task = (fileQueues.get(file) ?? Promise.resolve()).catch(() => {}).then(action)
+  fileQueues.set(file, task)
+  const release = () => {
+    if (fileQueues.get(file) === task) fileQueues.delete(file)
   }
-  if (input === null || input === undefined) throw new Error("Tong 配置文件为空")
-  return validateConfig(input)
+  void task.then(release, release)
+  return task
+}
+
+async function writeConfigFile(file, source, expectedSource) {
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  const temporary = `${file}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(temporary, source, { mode: 0o600, flag: "wx" })
+    if (expectedSource !== undefined) {
+      const current = await fs.readFile(file, "utf8").catch(err => {
+        if (err.code === "ENOENT") return null
+        throw err
+      })
+      // 补齐过程中编辑器再次保存时，重新读取最新文件再补齐。
+      if (current !== expectedSource) return false
+    }
+    await fs.rename(temporary, file)
+    return true
+  } finally {
+    await fs.rm(temporary, { force: true })
+  }
+}
+
+function fillMissing(document, mapping, input, template) {
+  let changed = false
+  for (const [key, value] of Object.entries(template)) {
+    if (!Object.hasOwn(input, key)) {
+      mapping.set(key, document.createNode(structuredClone(value)))
+      changed = true
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+      let child = mapping.get(key, true)
+      if (YAML.isAlias(child)) child = child.resolve(document)
+      if (YAML.isMap(child))
+        changed = fillMissing(document, child, input[key], value) || changed
+    }
+  }
+  return changed
+}
+
+async function readConfig(file, fallback) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const source = await fs.readFile(file, "utf8").catch(err => {
+      if (err.code === "ENOENT" && fallback) return null
+      throw err
+    })
+    if (source === null) {
+      const config = validateConfig(fallback)
+      const restored = await withConfigFile(file, () =>
+        writeConfigFile(file, `# Tong.Bot 管理 API；保存后自动生效\n${YAML.stringify(config)}`, null),
+      )
+      if (restored) return config
+      continue
+    }
+    let document, input
+    try {
+      document = YAML.parseDocument(source)
+      if (document.errors.length) throw new Error()
+      input = document.toJS()
+    } catch {
+      // 不把解析器附带的配置原文写入日志，避免泄露管理密码。
+      throw new Error("Tong 配置 YAML 格式错误")
+    }
+    if (input === null || input === undefined) throw new Error("Tong 配置文件为空")
+    // 先校验已有值，格式错误时绝不通过默认值掩盖问题或覆盖原文件。
+    const config = validateConfig(input)
+    if (!fillMissing(document, document.contents, input, defaults)) return config
+    const completed = await withConfigFile(file, () =>
+      writeConfigFile(file, document.toString(), source),
+    )
+    if (completed) return config
+  }
+  throw new Error("Tong 配置持续变化，稍后重试补齐")
 }
 
 export async function loadConfig() {
-  try {
-    return await readConfig(configPath)
-  } catch (err) {
-    if (err.code !== "ENOENT") throw err
-    return saveConfig(defaults)
-  }
+  return readConfig(configPath, defaults)
 }
 
 export function watchConfig(
   onChange,
   onError,
-  { file = configPath, interval = 1000, debounceMs = 300 } = {},
+  { file = configPath, interval = 1000, debounceMs = 300, initialConfig } = {},
 ) {
   let closed = false,
     timer,
     running = false,
     dirty = false
+  let lastConfig = initialConfig, lastApplied
   const drain = async () => {
     if (running || closed) return
     running = true
@@ -213,8 +350,12 @@ export function watchConfig(
       while (dirty && !closed) {
         dirty = false
         try {
-          const config = await readConfig(file)
-          if (!closed) await onChange(config)
+          const config = await readConfig(file, lastConfig)
+          if (!closed && !isDeepStrictEqual(config, lastApplied)) {
+            await onChange(config)
+            lastConfig = config
+            lastApplied = config
+          }
         } catch (err) {
           if (!closed) onError(err)
         }
@@ -243,17 +384,11 @@ export function watchConfig(
 
 export async function saveConfig(input) {
   const config = validateConfig(input)
-  await fs.mkdir(path.dirname(configPath), { recursive: true })
-  const temporary = `${configPath}.${randomUUID()}.tmp`
-  try {
-    await fs.writeFile(
-      temporary,
+  return withConfigFile(configPath, async () => {
+    await writeConfigFile(
+      configPath,
       `# Tong.Bot 管理 API；保存后自动生效\n${YAML.stringify(config)}`,
-      { mode: 0o600, flag: "wx" },
     )
-    await fs.rename(temporary, configPath)
-  } finally {
-    await fs.rm(temporary, { force: true })
-  }
-  return config
+    return config
+  })
 }

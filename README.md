@@ -20,11 +20,20 @@ password: "你的管理密码"
 defaultProtocol: Linux
 permission: master
 captchaAuto: true
+captchaPollIntervalMs: 2500
 captchaApiUrl: "https://captcha-nt-api.928100.xyz/"
 captchaPageBase: "https://CapNT.928100.xyz/"
 oneBot:
   url: ""
   accessToken: ""
+webLogin:
+  enabled: false
+  host: "127.0.0.1"
+  port: 8087
+  accessToken: ""
+  allowedOrigins: []
+  sessionTtlSeconds: 900
+  maxSessions: 20
 ```
 
 修改 OneBot 地址、令牌等连接参数时，全局连接会重新建立

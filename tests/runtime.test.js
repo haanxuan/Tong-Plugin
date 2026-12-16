@@ -1,6 +1,8 @@
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs/promises"
+import { existsSync } from "node:fs"
+import YAML from "yaml"
 import os from "node:os"
 import path from "node:path"
 import { EventEmitter } from "node:events"
@@ -179,8 +181,8 @@ test("保存 YAML 自动更新权限和默认协议，保留已有 QQ、群消�
   assert.equal(runtime.adapter.pending.size, 0)
 })
 
-test("错误、空白或丢失的配置保留运行中配置，修复或原子替换后恢复自动生效", async t => {
-  const { runtime, bot } = await fixture(t)
+test("错误或空白配置保留原文，缺失文件自动恢复，修复或原子替换后继续热更新", async t => {
+  const { runtime, bot, config } = await fixture(t, { username: "saved-user", password: "saved-password" })
   const previous = runtime.adapter
   const warnings = () => bot.logs.filter(row => row.level === "warn").length
   for (const content of ["password: [private-secret", "", "permission: invalid"]) {
@@ -192,10 +194,10 @@ test("错误、空白或丢失的配置保留运行中配置，修复或原子�
     assert.equal(await fs.readFile(configPath, "utf8"), content)
   }
   assert.ok(bot.logs.every(row => !row.message.includes("private-secret")))
-  const count = warnings()
   await fs.unlink(configPath)
-  await until(() => warnings() > count)
-  await assert.rejects(fs.stat(configPath), { code: "ENOENT" })
+  await until(() => existsSync(configPath))
+  assert.deepEqual(await loadConfig(), config)
+  assert.equal(runtime.adapter, previous)
   const replacement = path.join(directory, "replacement.yaml")
   await fs.writeFile(replacement, "permission: admin\n")
   await fs.rename(replacement, configPath)
@@ -293,14 +295,27 @@ test("锅巴保存后自动生效，空密码和令牌保留旧值，校验失�
   const { runtime } = await fixture(t, {
     password: "test-password",
     oneBot: { accessToken: "test-token" },
+    webLogin: { host: "127.0.0.1", port: 18082, accessToken: "web-token" },
   })
   const Result = {
     ok: (_, message) => ({ ok: true, message }),
     error: message => ({ ok: false, message }),
   }
   const panel = supportGuoba().configInfo
+  const masked = await panel.getConfigData()
+  assert.equal(masked.password, "")
+  assert.equal(masked.oneBot.accessToken, "")
+  assert.equal(masked.webLogin.accessToken, "")
+  assert.equal(masked.webLogin.port, 18082)
   const result = await panel.setConfigData(
-    { permission: "all", password: "", "oneBot.accessToken": "" },
+    {
+      permission: "all",
+      password: "",
+      "oneBot.accessToken": "",
+      "webLogin.host": "0.0.0.0",
+      "webLogin.port": 18083,
+      "webLogin.accessToken": "",
+    },
     { Result },
   )
   assert.equal(result.ok, true)
@@ -308,6 +323,9 @@ test("锅巴保存后自动生效，空密码和令牌保留旧值，校验失�
   await until(() => runtime.adapter.config.permission === "all")
   assert.equal(runtime.adapter.config.password, "test-password")
   assert.equal(runtime.adapter.config.oneBot.accessToken, "test-token")
+  assert.equal(runtime.adapter.config.webLogin.accessToken, "web-token")
+  assert.equal(runtime.adapter.config.webLogin.host, "0.0.0.0")
+  assert.equal(runtime.adapter.config.webLogin.port, 18083)
   const previous = await fs.readFile(configPath, "utf8")
   const invalid = await panel.setConfigData({ permission: "invalid" }, { Result })
   assert.equal(invalid.ok, false)
@@ -462,4 +480,98 @@ test("配置更新等待时同会话可以继续并替换登录，其他会话�
   await other
   assert.equal(otherRan, true)
   assert.notEqual(runtime.adapter, previous)
+})
+
+test("配置文件缺失时生成完整默认配置", async () => {
+  await fs.rm(configPath, { force: true })
+  const config = await loadConfig()
+  const stored = YAML.parse(await fs.readFile(configPath, "utf8"))
+  assert.deepEqual(stored, config)
+  assert.deepEqual(config, validateConfig({}))
+  assert.equal(stored.captchaPollIntervalMs, 2500)
+  assert.equal(stored.webLogin.enabled, false)
+  assert.equal(stored.webLogin.host, "127.0.0.1")
+  assert.equal(stored.webLogin.port, 8087)
+})
+
+test("缺失字段自动补齐写回，保留已有值、嵌套配置、注释和自定义字段，重复加载不重写", async t => {
+  await fs.mkdir(path.dirname(configPath), { recursive: true })
+  const source = [
+    "# 用户配置注释",
+    "username: user",
+    "password: \"secret:# value\" # 密码注释",
+    "enabled: false",
+    "captchaAuto: false",
+    "captchaRetry: 0",
+    "captchaPollIntervalMs: 4000",
+    "oneBot:",
+    "  accessToken: token",
+    "  name: Custom",
+    "webLogin:",
+    "  port: 18082 # 端口注释",
+    "  allowedOrigins: []",
+    "  custom: keep",
+    "custom:",
+    "  enabled: true",
+    "",
+  ].join("\n")
+  await fs.writeFile(configPath, source)
+  const before = YAML.parse(source)
+  const config = await loadConfig()
+  const completed = await fs.readFile(configPath, "utf8")
+  const stored = YAML.parse(completed)
+  assert.deepEqual(config, validateConfig(before))
+  for (const [key, value] of Object.entries(before)) {
+    if (key === "oneBot" || key === "webLogin") {
+      for (const [field, nested] of Object.entries(value))
+        assert.deepEqual(stored[key][field], nested)
+    } else assert.deepEqual(stored[key], value)
+  }
+  assert.equal(stored.oneBot.connectTimeoutSeconds, 45)
+  assert.equal(stored.webLogin.host, "127.0.0.1")
+  for (const comment of ["用户配置注释", "密码注释", "端口注释"])
+    assert.ok(completed.includes(comment))
+  const write = t.mock.method(fs, "writeFile", fs.writeFile)
+  await loadConfig()
+  assert.equal(write.mock.callCount(), 0)
+  assert.equal(await fs.readFile(configPath, "utf8"), completed)
+})
+
+test("空白、格式错误、无效值和无效嵌套对象不被自动补齐覆盖", async () => {
+  for (const source of ["", "# 只有注释\n", "password: [secret", "captchaPollIntervalMs: 0\n", "oneBot: null\n", "webLogin: []\n"]) {
+    await fs.writeFile(configPath, source)
+    await assert.rejects(loadConfig())
+    assert.equal(await fs.readFile(configPath, "utf8"), source)
+  }
+})
+
+test("补齐过程中用户再次保存时重新读取，避免旧快照覆盖新配置", async t => {
+  await fs.writeFile(configPath, "username: old\n")
+  const writeFile = fs.writeFile.bind(fs)
+  let replaced = false
+  t.mock.method(fs, "writeFile", async (file, ...args) => {
+    await writeFile(file, ...args)
+    if (!replaced && String(file).endsWith(".tmp")) {
+      replaced = true
+      await writeFile(configPath, "# 新保存内容\nusername: latest\npassword: new-password\n")
+    }
+  })
+  const config = await loadConfig()
+  assert.equal(config.username, "latest")
+  assert.equal(config.password, "new-password")
+  const source = await fs.readFile(configPath, "utf8")
+  assert.match(source, /新保存内容/)
+  assert.equal(YAML.parse(source).captchaPollIntervalMs, 2500)
+  assert.deepEqual((await fs.readdir(path.dirname(configPath))).filter(file => file.endsWith(".tmp")), [])
+})
+
+test("补齐写回失败保留原文件并清理临时文件，修复后可以重试", async t => {
+  const source = "username: user\npassword: keep-password\n"
+  await fs.writeFile(configPath, source)
+  t.mock.method(fs, "rename", async () => { throw new Error("补齐写入失败") })
+  await assert.rejects(loadConfig(), /补齐写入失败/)
+  assert.equal(await fs.readFile(configPath, "utf8"), source)
+  assert.deepEqual((await fs.readdir(path.dirname(configPath))).filter(file => file.endsWith(".tmp")), [])
+  fs.rename.mock.restore()
+  assert.equal((await loadConfig()).password, "keep-password")
 })

@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Tong-Plugin QQ 网页扫码与密码登录">
+  <title>XxxX</title>
+  <link rel="icon" href="https://accounts.qq.com/favicon.ico" type="image/x-icon">
+  <link rel="stylesheet" href="styles.css">
+  <script src="config.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <a class="brand" href="./" aria-label="Tong.Bot 网页登录">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4c4.5 0 8 2.8 8 6.5S16.5 17 12 17c-1 0-2-.1-3-.5L5 19l1.2-3.6A6.2 6.2 0 0 1 4 10.5C4 6.8 7.5 4 12 4Z"/>
+          <path d="M9 10.5h.01M15 10.5h.01" stroke-width="3"/>
+        </svg>
+      </span>
+      <span>Tong <span class="brand-divider">/</span> <span class="brand-label">网页登录</span></span>
+    </a>
+
+    <div class="flow-card" id="flow-card" data-stage="login">
+      <ol class="steps" aria-label="登录流程">
+        <li class="is-current" aria-current="step"><span class="step-number">1</span><span>选择登录</span></li>
+        <li><span class="step-number">2</span><span>扫码 / 验证</span></li>
+        <li><span class="step-number">3</span><span>接入完成</span></li>
+      </ol>
+
+      <section class="stage" id="login-stage" aria-labelledby="login-title">
+        <div class="stage-heading">
+          <p class="eyebrow">TONG.BOT</p>
+          <h1 id="login-title" tabindex="-1">登录 QQ 账号</h1>
+          <p class="description">QQ 扫码或账号密码登录，上线后接入 Yunzai</p>
+        </div>
+
+        <div class="notice" id="service-notice" hidden>
+          <span id="service-message"></span>
+          <button type="button" class="text-button" id="retry-service">重试连接</button>
+        </div>
+
+        <div class="mode-tabs" role="tablist" aria-label="登录方式">
+          <button type="button" class="mode-tab is-active" id="tab-qr" role="tab" aria-selected="true" aria-controls="qr-form">扫码登录</button>
+          <button type="button" class="mode-tab" id="tab-password" role="tab" aria-selected="false" aria-controls="password-form">密码登录</button>
+        </div>
+
+        <form id="qr-form" novalidate>
+          <label for="qr-protocol">登录协议</label>
+          <select id="qr-protocol" name="protocol">
+            <option value="Linux">Linux</option>
+            <option value="Mac">Mac</option>
+          </select>
+          <details class="advanced" id="qr-options">
+            <summary>恢复已有账号（可选）</summary>
+            <div class="details-body">
+              <label for="qr-target">QQ 号或实例 ID</label>
+              <input id="qr-target" name="target" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="留空将自动新建登录实例">
+            </div>
+          </details>
+          <p class="form-error" id="qr-error" role="alert" hidden></p>
+          <button class="button button-primary button-wide" id="submit-qr" type="submit">获取登录二维码 <span aria-hidden="true">→</span></button>
+        </form>
+
+        <form id="password-form" novalidate hidden>
+          <input id="uin" name="uin" type="text" inputmode="numeric" maxlength="10" autocomplete="username" spellcheck="false" placeholder="QQ" aria-label="QQ" required>
+          <div class="password-field">
+            <input id="password" name="password" type="text" maxlength="256" autocomplete="current-password" spellcheck="false" placeholder="密码" aria-label="密码" required>
+            <button type="button" class="password-toggle" id="toggle-password" aria-label="隐藏密码" aria-pressed="true">隐藏</button>
+          </div>
+          <label for="password-protocol">登录协议</label>
+          <select id="password-protocol" name="protocol">
+            <option value="Linux">Linux</option>
+            <option value="Mac">Mac</option>
+          </select>
+          <p class="form-error" id="password-error" role="alert" hidden></p>
+          <button class="button button-primary button-wide" id="submit-password" type="submit">开始密码登录 <span aria-hidden="true">→</span></button>
+        </form>
+
+        <p class="quiet-note">本服务免费提供，若是交易所得则是被骗！</p>
+      </section>
+
+      <section class="stage" id="access-stage" aria-labelledby="access-title" hidden>
+        <div class="stage-heading">
+          <p class="eyebrow">ACCESS</p>
+          <h1 id="access-title" tabindex="-1">输入访问口令</h1>
+          <p class="description">当前网页登录服务已启用访问口令保护，请输入口令后继续</p>
+        </div>
+        <form id="access-form" novalidate>
+          <label for="passphrase">访问口令</label>
+          <input id="passphrase" type="password" maxlength="256" autocomplete="off" placeholder="请输入访问口令" required>
+          <p class="form-error" id="access-error" role="alert" hidden></p>
+          <button class="button button-primary button-wide" id="submit-access" type="submit">继续登录 <span aria-hidden="true">→</span></button>
+        </form>
+        <button type="button" class="back-button" id="back-to-login">返回登录方式</button>
+      </section>
+
+      <section class="stage stage-centered" id="progress-stage" aria-labelledby="progress-title" hidden>
+        <div class="progress-orbit" aria-hidden="true"><span></span></div>
+        <p class="account-label" id="progress-account"></p>
+        <h1 id="progress-title" tabindex="-1">正在连接</h1>
+        <p class="description status-message" id="progress-message" role="status" aria-live="polite">正在连接登录服务，请稍候…</p>
+      </section>
+
+      <section class="stage stage-centered" id="qr-stage" aria-labelledby="qr-title" hidden>
+        <p class="eyebrow" id="qr-eyebrow">QR LOGIN</p>
+        <h1 id="qr-title" tabindex="-1">手机 QQ 扫码登录</h1>
+        <p class="account-label" id="qr-account"></p>
+        <div class="qr-frame">
+          <img id="qr-image" alt="QQ 登录二维码" width="240" height="240">
+        </div>
+        <p class="status-pill" id="qr-status" role="status" aria-live="polite">请使用手机 QQ 摄像头扫码登录</p>
+        <p class="description qr-hint">务必勾选 【下次登录无需手机确认】</p>
+      </section>
+
+      <section class="stage" id="verification-stage" aria-labelledby="challenge-title" hidden>
+        <div class="stage-heading">
+          <p class="eyebrow" id="challenge-type">安全验证</p>
+          <h1 id="challenge-title" tabindex="-1">完成安全验证</h1>
+          <p class="account-label" id="verification-account"></p>
+          <p class="description" id="challenge-message"></p>
+        </div>
+
+        <p class="notice warn-notice" id="challenge-warning" hidden></p>
+
+        <div class="qr-frame qr-frame-compact" id="challenge-qr-wrap" hidden>
+          <img id="challenge-qr" alt="安全验证二维码" width="240" height="240">
+        </div>
+
+        <div class="info-box" id="uplink-box" hidden>
+          <div class="info-row">
+            <div>
+              <span class="info-label">收件号码</span>
+              <code class="info-value" id="uplink-to"></code>
+            </div>
+            <button type="button" class="button button-secondary button-sm" id="copy-uplink-to">复制</button>
+          </div>
+          <div class="info-row">
+            <div>
+              <span class="info-label">短信内容（保留空格和前导零）</span>
+              <code class="info-value" id="uplink-sms"></code>
+            </div>
+            <button type="button" class="button button-secondary button-sm" id="copy-uplink-sms">复制</button>
+          </div>
+        </div>
+
+        <div class="verification-link" id="challenge-link-row" hidden>
+          <a id="challenge-link" class="button button-primary" target="_blank" rel="noopener noreferrer">打开验证页面 <span aria-hidden="true">↗</span></a>
+          <button type="button" class="button button-secondary" id="copy-link">复制链接</button>
+        </div>
+
+        <p class="waiting-note" id="automatic-note" role="status" hidden>
+          <span class="small-spinner" aria-hidden="true"></span>
+          <span id="automatic-note-text">等待验证完成，通过后将自动继续</span>
+        </p>
+
+        <form id="code-form" class="inline-form" novalidate hidden>
+          <label for="code-input" id="code-label">请输入验证码</label>
+          <input id="code-input" type="text" autocomplete="one-time-code" spellcheck="false" inputmode="numeric">
+          <button type="submit" class="button button-primary button-wide" id="code-submit">提交</button>
+        </form>
+
+        <div class="action-stack" id="challenge-actions" hidden></div>
+
+        <details class="advanced manual" id="manual-captcha" hidden>
+          <summary>手动提交滑块凭证（ticket / randstr）</summary>
+          <form class="details-body" id="captcha-form" novalidate>
+            <label for="ticket">ticket</label>
+            <input id="ticket" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="验证返回的 ticket（或直接粘贴 JSON）">
+            <label for="randstr">randstr</label>
+            <input id="randstr" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="验证返回的 randstr">
+            <button type="submit" class="button button-primary button-wide" id="captcha-submit">提交滑块验证</button>
+          </form>
+        </details>
+      </section>
+
+      <section class="stage stage-centered" id="result-stage" aria-labelledby="result-title" data-result="online" hidden>
+        <div class="result-icon" id="result-icon" aria-hidden="true">✓</div>
+        <p class="account-label" id="result-account"></p>
+        <h1 id="result-title" tabindex="-1">登录成功</h1>
+        <p class="description status-message" id="result-message"></p>
+        <button type="button" class="button button-primary button-wide" id="new-login">登录其他账号</button>
+      </section>
+
+      <div class="session-support" id="session-support" hidden>
+        <p class="notice connection-notice" id="connection-notice" role="status" hidden>
+          <span id="connection-message">连接暂时中断，正在重连…</span>
+          <button type="button" class="text-button" id="refresh-session">立即重试</button>
+        </p>
+        <p class="feedback" id="action-feedback" role="status" hidden></p>
+        <button type="button" class="cancel-button" id="cancel-session">取消本次登录</button>
+        <details class="login-details" id="login-details">
+          <summary>查看登录记录</summary>
+          <ol class="timeline" id="timeline" aria-label="登录记录"></ol>
+        </details>
+      </div>
+    </div>
+  </main>
+
+  <noscript><div class="boot-error">请启用 JavaScript 后使用 Tong 网页登录。</div></noscript>
+</body>
+</html>

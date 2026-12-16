@@ -49,14 +49,14 @@ export default class TongAdapter {
   connectionCache = new Map()
   syncErrors = new Map()
 
-  constructor(config, host = globalThis.Bot, server = {}) {
+  constructor(config, host = globalThis.Bot, server = {}, { onLoad } = {}) {
     this.config = config
     this.host = host
     this.server = server
+    this.onLoad = onLoad
     // 自动 Ticket 查询使用全局 fetch；实例属性便于测试替换。
     this.fetch = globalThis.fetch
   }
-
   // 记录 OneBotv11 连接对象：核心删除共享槽位后，仍可用它恢复注册。
   rememberBot(uin, bot) {
     if (!uin || !isOneBotBot(bot)) return
@@ -156,8 +156,8 @@ export default class TongAdapter {
     this.connectHandler = data => this.rememberBot(data?.self_id, data?.bot)
     this.host.on("connect", this.connectHandler)
     this.syncTask = this.runSync()
+    this.onLoad?.(this)
   }
-
   async runSync() {
     const signal = this.controller.signal
     let failures = 0
@@ -328,7 +328,18 @@ export default class TongAdapter {
   }
 
   login(
-    { target = "", protocol, uin, password, key, requesterId, messageKey, messageTtl = 300000 },
+    {
+      target = "",
+      protocol,
+      uin,
+      password,
+      key,
+      requesterId,
+      messageKey,
+      messageTtl = 300000,
+      hooks,
+      stopOnCancel = false,
+    },
     send,
   ) {
     this.load()
@@ -343,7 +354,7 @@ export default class TongAdapter {
         this.loginMessages.delete(this.loginMessages.keys().next().value)
       this.loginMessages.set(messageKey, now + messageTtl)
     }
-    const request = { target, protocol, uin, password, key, requesterId }
+    const request = { target, protocol, uin, password, key, requesterId, hooks, stopOnCancel }
     if (this.loginResumes.has(key)) return this.loginResumes.get(key)
     if (this.pending.has(key)) {
       const session = this.loginTasks.get(key)
@@ -359,7 +370,7 @@ export default class TongAdapter {
 
   startLogin(request, send) {
     this.controller.signal.throwIfAborted()
-    const { key, target, protocol, uin, password } = request
+    const { key, target, protocol, uin, password, hooks, stopOnCancel } = request
     const controller = new AbortController()
     const session = {
       target,
@@ -370,6 +381,8 @@ export default class TongAdapter {
       signal: AbortSignal.any([this.controller.signal, controller.signal]),
       key,
       send,
+      hooks: hooks || null,
+      stopOnCancel: Boolean(stopOnCancel),
       busy: false,
       submittedId: null,
     }
@@ -470,6 +483,12 @@ export default class TongAdapter {
     } catch (err) {
       // 拿不到有效勾选链接时放弃自动获取，保留手动提交路径。
       session.captcha = { id: challenge.id, error: err.message }
+      void session.hooks?.onChallenge?.({
+        challenge,
+        auto: false,
+        uin: session.uin,
+        fallbackError: err.message,
+      })
       return
     }
     const task = { id: challenge.id, error: "", promise: null }
@@ -481,6 +500,12 @@ export default class TongAdapter {
         challenge.expiresAt || Infinity,
         Date.now() + this.config.captchaTimeoutSeconds * 1000,
       )
+      const wait = () =>
+        delay(
+          Math.min(this.config.captchaPollIntervalMs ?? 2500, Math.max(0, deadline - Date.now())),
+          undefined,
+          { signal },
+        ).catch(() => {})
       while (Date.now() < deadline && session.captcha === task) {
         let body
         try {
@@ -496,6 +521,12 @@ export default class TongAdapter {
           if (++failures > this.config.captchaRetry) {
             task.error = err.message
             try {
+              await session.hooks?.onChallenge?.({
+                challenge,
+                auto: false,
+                uin: session.uin,
+                fallbackError: err.message,
+              })
               const manual = await verificationMessage(challenge, session.uin)
               await session.send(
                 `${`自动获取 Ticket 失败（${err.message}），请手动完成验证。`}\n${manual}`,
@@ -503,13 +534,14 @@ export default class TongAdapter {
             } catch {}
             return
           }
-          await delay(1000, undefined, { signal }).catch(() => {})
+          await wait()
           continue
         }
         const answer = captchaTicket(body)
         if (answer) {
           if (pending) {
             pending = false
+            await session.hooks?.onChallenge?.({ challenge, auto: true, uin: session.uin })
             await session.send(
               captchaAutoMessage(challenge, session.uin, this.config.captchaPageBase),
             )
@@ -521,19 +553,17 @@ export default class TongAdapter {
         // status "0" 表示当前空闲，此时再让用户打开验证页。
         if (pending) {
           pending = false
+          await session.hooks?.onChallenge?.({ challenge, auto: true, uin: session.uin })
           await session.send(
             captchaAutoMessage(challenge, session.uin, this.config.captchaPageBase),
           )
         }
-        await delay(Math.max(500, Math.min(2000, this.config.pollIntervalMs / 2)), undefined, {
-          signal,
-        }).catch(() => {})
+        await wait()
       }
     })().catch(err => {
       if (err.name !== "AbortError") task.error = err.message
     })
   }
-
   captchaFallback(session) {
     const error = session.captcha?.error
     session.captcha = null
@@ -622,6 +652,13 @@ export default class TongAdapter {
     signal = session.signal
     let passwordAttempted = false
     if (passwordLogin) this.verifications.set(key, session)
+    await session.hooks?.onState?.({
+      phase: passwordLogin ? "authenticating" : "waiting-qr",
+      instanceId,
+      profile,
+      uin: row.uin ? String(row.uin) : String(uin || ""),
+      nickname: row.nickname || "",
+    })
     try {
       if (passwordLogin) {
         try {
@@ -655,6 +692,15 @@ export default class TongAdapter {
           session.ready = true
           session.signal = this.controller.signal
           signal = this.controller.signal
+          await session.hooks?.onChallenge?.(null)
+          await session.hooks?.onQr?.(null)
+          await session.hooks?.onState?.({
+            phase: "connecting-onebot",
+            instanceId,
+            profile,
+            uin: String(row.uin || uin || ""),
+            nickname: row.nickname || "",
+          })
           const connection = await this.ensureConnection(row)
           await this.waitForOneBot(row, connection, cancelled.signal)
           const message = await this.loginSuccessMessage()
@@ -676,11 +722,28 @@ export default class TongAdapter {
                 continue
               }
               const fallback = this.captchaFallback(session)
+              await session.hooks?.onChallenge?.({
+                challenge,
+                auto: false,
+                uin,
+                fallbackError: fallback,
+              })
               const message = await verificationMessage(challenge, uin)
               signal.throwIfAborted()
               await send(fallback ? `${fallback}\n${message}` : message)
               challengeId = challenge.id
             }
+          } else if (challengeId) {
+            challengeId = null
+            await session.hooks?.onChallenge?.(null)
+            await session.hooks?.onState?.({
+              phase: "authenticating",
+              instanceId,
+              profile,
+              uin: String(row.uin || uin || ""),
+              nickname: row.nickname || "",
+              state: row.state,
+            })
           }
         }
         if (
@@ -688,10 +751,21 @@ export default class TongAdapter {
           row.state === "waiting-for-scan" ||
           row.state === "waiting-for-confirm"
         ) {
+          if (row.state === "waiting-for-confirm") {
+            await session.hooks?.onState?.({
+              phase: "waiting-confirm",
+              instanceId,
+              profile,
+              uin: String(row.uin || uin || ""),
+              nickname: row.nickname || "",
+              state: row.state,
+            })
+          }
           const qr = await this.api.qr(instanceId, signal)
           if (qr) {
             const hash = createHash("sha256").update(qr).digest("hex")
             if (hash !== qrHash) {
+              await session.hooks?.onQr?.({ buffer: qr, hash, state: row.state })
               await send(["机器人QQ 摄像头 扫码登录", { type: "image", file: qr }])
               qrHash = hash
             }
@@ -713,7 +787,10 @@ export default class TongAdapter {
             : error instanceof Error
               ? error
               : new Error(String(error))
-      if ((passwordAttempted || (session.restarting && !passwordLogin)) && !qqLoggedIn) {
+      if (
+        (passwordAttempted || ((session.restarting || session.stopOnCancel) && !passwordLogin)) &&
+        !qqLoggedIn
+      ) {
         try {
           const stopSignal = AbortSignal.timeout(5000)
           const current = (await this.api.instances({ signal: stopSignal })).find(
@@ -761,6 +838,7 @@ export default class TongAdapter {
       const answer = verificationAnswer(challenge, input)
       await this.api.verify(instanceId, challenge.id, answer, signal)
       session.submittedId = challenge.id
+      if (challenge.kind === "captcha") session.captcha = null
     } finally {
       session.busy = false
     }
@@ -773,6 +851,12 @@ export default class TongAdapter {
     return this.pending.get(key)?.catch(() => {})
   }
 
+  cancelSession(key, reason = "登录已取消") {
+    const session = this.loginTasks.get(key)
+    if (!session) return Promise.resolve()
+    session.controller.abort(new Error(reason))
+    return this.pending.get(key)?.catch(() => {})
+  }
   async loginSuccessMessage() {
     try {
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(5000)])

@@ -15,7 +15,7 @@ export function parsePasswordLogin(text) {
   return { protocol, uin, password, target: uin }
 }
 
-function trustedUrl(value) {
+export function trustedUrl(value) {
   try {
     if (typeof value !== "string" || value.length > 8192 || /[\x00-\x1f\x7f]/.test(value))
       return null
@@ -32,6 +32,37 @@ function trustedUrl(value) {
   }
 }
 
+function verifiedQrUrl(challenge) {
+  const url = trustedUrl(challenge?.url)
+  const pathname = url?.pathname.replace(/\/+$/, "")
+  if (
+    !url ||
+    url.href.length > 2953 ||
+    (challenge.kind === "phone" &&
+      (url.hostname !== "accounts.qq.com" ||
+        ![
+          "/safe/verify",
+          "/safe/up/sms/verify",
+          "/safe/uin/up/sms/verify",
+          "/safe/phone/verify",
+        ].includes(pathname) ||
+        !url.searchParams.get("sig") ||
+        url.searchParams.getAll("sig").length !== 1))
+  )
+    throw new Error("QQ 手机验证链接无效，请重新登录")
+  return url
+}
+
+function validUplinkSms(challenge) {
+  return (
+    typeof challenge?.sendTo === "string" &&
+    /^\+?[0-9]{3,32}$/.test(challenge.sendTo) &&
+    typeof challenge?.sms === "string" &&
+    Boolean(challenge.sms.trim()) &&
+    Buffer.byteLength(challenge.sms) <= 4096 &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(challenge.sms)
+  )
+}
 const phoneKinds = ["sms_request", "sms_issue", "verify_uin", "uplink_sms", "sms"]
 const actions = {
   手机: "phone",
@@ -132,14 +163,7 @@ export async function verificationMessage(challenge, uin) {
         .join("\n")
       break
     case "uplink_sms":
-      if (
-        typeof challenge.sendTo !== "string" ||
-        !/^\+?[0-9]{3,32}$/.test(challenge.sendTo) ||
-        typeof challenge.sms !== "string" ||
-        !challenge.sms.trim() ||
-        Buffer.byteLength(challenge.sms) > 4096 ||
-        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(challenge.sms)
-      )
+      if (!validUplinkSms(challenge))
         return `短信信息不完整，请发送 ${command("手机")} 改用手机 QQ 验证`
       text = `请用绑定手机${challenge.phoneNum ? ` ${challenge.phoneNum}` : ""}主动发送短信。\n收件号码：${challenge.sendTo}\n短信内容（保留空格和前导零）：\n${challenge.sms}\n发送后：${command("已发送")}\n改用手机 QQ：${command("手机")}`
       if (challenge.retryAt > Date.now())
@@ -152,23 +176,7 @@ export async function verificationMessage(challenge, uin) {
       break
     case "phone":
     case "device": {
-      const url = trustedUrl(challenge.url)
-      const path = url?.pathname.replace(/\/+$/, "")
-      if (
-        !url ||
-        url.href.length > 2953 ||
-        (challenge.kind === "phone" &&
-          (url.hostname !== "accounts.qq.com" ||
-            ![
-              "/safe/verify",
-              "/safe/up/sms/verify",
-              "/safe/uin/up/sms/verify",
-              "/safe/phone/verify",
-            ].includes(path) ||
-            !url.searchParams.get("sig") ||
-            url.searchParams.getAll("sig").length !== 1))
-      )
-        throw new Error("QQ 手机验证链接无效，请重新登录")
+      const url = verifiedQrUrl(challenge)
       text =
         challenge.kind === "device"
           ? `用原QQ${uin ? ` ${uin}` : ""} 扫码授权\n可用 相册扫码 长按识别`
@@ -225,4 +233,95 @@ export function captchaTicket(body) {
 export function captchaAutoMessage(challenge, uin, pageBase) {
   // 自动模式只回链接，减少无关文字。
   return captchaPageUrl(challenge, pageBase)
+}
+
+export async function formatWebChallenge(
+  challenge,
+  { uin = "", auto = false, pageBase, fallbackError = "" } = {},
+) {
+  if (!challenge || typeof challenge !== "object") return null
+  const base = {
+    id: String(challenge.id || ""),
+    kind: String(challenge.kind || "unsupported"),
+    expiresAt: Number(challenge.expiresAt) || 0,
+  }
+  switch (challenge.kind) {
+    case "captcha": {
+      const url = trustedUrl(challenge.url)
+      if (!url) throw new Error("QQ 验证链接无效，请重新登录")
+      let automatic = Boolean(auto)
+      let displayUrl = url.href
+      if (automatic) {
+        try {
+          displayUrl = captchaPageUrl(challenge, pageBase)
+        } catch {
+          automatic = false
+        }
+      }
+      return {
+        ...base,
+        auto: automatic,
+        url: displayUrl,
+        manualUrl: url.href,
+        fallbackError: String(fallbackError || ""),
+      }
+    }
+    case "device_choice":
+      return base
+    case "sms_request":
+      return {
+        ...base,
+        phoneNum: String(challenge.phoneNum || ""),
+        uplink: Boolean(challenge.uplink),
+        receive: Boolean(challenge.receive),
+      }
+    case "verify_uin":
+      return base
+    case "sms":
+      return {
+        ...base,
+        phoneNum: String(challenge.phoneNum || ""),
+        invalid: Boolean(challenge.invalid),
+        resendAt: Number(challenge.resendAt) || 0,
+      }
+    case "uplink_sms":
+      if (!validUplinkSms(challenge)) {
+        return {
+          ...base,
+          phoneNum: String(challenge.phoneNum || ""),
+          invalidPayload: true,
+        }
+      }
+      return {
+        ...base,
+        phoneNum: String(challenge.phoneNum || ""),
+        sendTo: challenge.sendTo,
+        sms: challenge.sms,
+        retryAt: Number(challenge.retryAt) || 0,
+        invalidPayload: false,
+      }
+    case "sms_issue":
+      return {
+        ...base,
+        remoteCode: challenge.remoteCode ?? "",
+        canRetry: challenge.retryAt !== undefined,
+        retryAt: Number(challenge.retryAt) || 0,
+      }
+    case "phone":
+    case "device": {
+      const url = verifiedQrUrl(challenge)
+      return {
+        ...base,
+        qrDataUrl: await QRCode.toDataURL(url.href, { width: 320, margin: 4 }),
+        device: Boolean(challenge.device),
+        uin: uin ? String(uin) : "",
+      }
+    }
+    default:
+      return {
+        ...base,
+        kind: "unsupported",
+        rawKind: String(challenge.kind || ""),
+      }
+  }
 }

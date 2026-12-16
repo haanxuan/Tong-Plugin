@@ -1878,6 +1878,7 @@ test("滑块默认自动查询 Ticket，成功后自动提交并继续登录", a
   const { adapter, state } = await fixture(t, {
     captchaApiUrl: "https://ticket.example.com/api/",
     captchaPageBase: "https://captcha.example.com/",
+    loginTimeoutSeconds: 5,
   })
   let ready
   const prompted = new Promise(resolve => {
