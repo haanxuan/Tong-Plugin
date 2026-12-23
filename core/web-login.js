@@ -551,7 +551,7 @@ export default class TongWebLoginServer {
       if (row?.nickname) record.nickname = String(row.nickname)
       if (row?.profile) record.protocol = protocolLabel(row.profile, record.protocol)
       if (!record.messages.some(item => item.text.startsWith("登录成功")))
-        this.message(record, "登录成功，账号已接入 Yunzai")
+        this.message(record, "登录成功，QQ 账号已上线，OneBot 会自动连接")
       this.finish(record, "online")
     } catch (err) {
       password = undefined

@@ -60,6 +60,7 @@ async function createMockTong(t) {
   const state = {
     instances: [],
     connections: [],
+    connected: true,
     creates: 0,
     attempts: 0,
     starts: 0,
@@ -165,8 +166,8 @@ async function createMockTong(t) {
         ...body,
         hasAccessToken: Boolean(body.accessToken),
         status: {
-          connected: true, state: "connected",
-          accounts: state.instances.map(row => ({ instanceId: row.id, uin: row.uin, connected: true })),
+          connected: state.connected, state: state.connected ? "connected" : "reconnecting",
+          accounts: state.instances.map(row => ({ instanceId: row.id, uin: row.uin, connected: state.connected })),
         },
       }
       delete conn.accessToken
@@ -393,8 +394,9 @@ test("访问口令校验、CORS 白名单与会话密钥隔离生效", async t =
   assert.equal((await cancelled.json()).state, "cancelled")
 })
 
-test("网页扫码登录通过 SSE 实时推送二维码、刷新、扫码确认并完成 OneBot 接入", async t => {
+test("网页扫码登录通过 SSE 推送二维码和 QQ 上线，OneBot 未连接也返回成功", async t => {
   const { state, baseUrl } = await createMockTong(t)
+  state.connected = false
   const host = makeHost()
   const config = validateConfig({
     baseUrl,
@@ -439,13 +441,11 @@ test("网页扫码登录通过 SSE 实时推送二维码、刷新、扫码确认
   await until(() => web.sessions.get(created.id)?.qr?.hash !== firstHash)
   assert.equal(web.sessions.get(created.id).state, "waiting-confirm")
 
-  // 完成扫码并注册 OneBotv11
+  // QQ 核心上线；云崽还没有注册，OneBot 仍在重连。
   state.instances[0].uin = 123456
   state.instances[0].nickname = "网页扫码测试"
   state.instances[0].online = true
   state.instances[0].state = "online"
-  host[123456] = registeredBot(123456)
-  host.uin.push(123456)
 
   const snapshots = await streamPromise
   assert.ok(snapshots.some(item => item.state === "waiting-qr" && item.qr?.dataUrl?.startsWith("data:image/png;base64,")))
@@ -455,6 +455,11 @@ test("网页扫码登录通过 SSE 实时推送二维码、刷新、扫码确认
   assert.equal(final.uin, "123456")
   assert.equal(final.nickname, "网页扫码测试")
   assert.equal(final.qr, null)
+  assert.deepEqual(host.uin, [])
+  assert.equal(state.connections.length, 1)
+  assert.equal(state.connections[0].status.connected, false)
+  assert.equal(state.deletes + state.stops, 0)
+  assert.ok(final.messages.some(message => message.text.startsWith("登录成功")))
 })
 
 test("网页扫码登录取消后会停止并清理本次新建的未登录实例", async t => {

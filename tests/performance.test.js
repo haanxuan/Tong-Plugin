@@ -275,42 +275,29 @@ test("扫码接口阻塞仍受登录等待时限约束并完成清理", { timeou
   assert.equal(adapter.instanceLocks.size, 0)
 })
 
-test("OneBot 状态接口阻塞受接入时限约束，保留已登录提示", { timeout: 4000 }, async t => {
-  const { adapter } = adapterFixture(t, {
-    pollIntervalMs: 100,
-    oneBot: { connectTimeoutSeconds: 1 },
-  })
-  adapter.api.connections = async ({ signal }) => {
-    await delay(10000, undefined, { signal })
-    return []
-  }
-  await assert.rejects(
-    adapter.waitForOneBot(
-      { id: "new", uin: 123456 },
-      {
-        id: "connection",
-        status: { state: "connecting" },
-      },
-    ),
-    /QQ 已登录.*尚未确认 Yunzai 接入/,
-  )
+test("QQ 登录成功不轮询 OneBot 状态，不等待接入超时", async t => {
+  const { adapter } = adapterFixture(t, { oneBot: { connectTimeoutSeconds: 300 } })
+  const row = { id: "existing", uin: 123456, online: true, profile: "linux-x64-3.2.35-54395" }
+  adapter.api.instances = async () => [row]
+  adapter.ensureConnection = async () => ({ status: { state: "connecting" } })
+  adapter.api.connections = () => assert.fail("不能为了登录成功轮询 OneBot 状态")
+  const messages = []
+  assert.equal((await adapter.login({ key: "online", target: "123456" }, message => messages.push(message))).online, true)
+  assert.deepEqual(messages, ["登录成功，共 1 个账号"])
 })
 
-test("等待 OneBot 接入时卸载保留 AbortError，不误报业务超时", async t => {
-  const { adapter } = adapterFixture(t, { pollIntervalMs: 100 })
+test("QQ 已登录，配置同步期间卸载保留 AbortError 且不删除账号", async t => {
+  const { adapter } = adapterFixture(t)
+  const row = { id: "existing", uin: 123456, online: true, profile: "linux-x64-3.2.35-54395" }
+  adapter.api.instances = async () => [row]
+  adapter.api.command = () => assert.fail("不能停止已上线账号")
+  adapter.api.deleteInstance = () => assert.fail("不能删除已上线账号")
   const entered = deferred()
-  adapter.api.connections = async ({ signal }) => {
+  adapter.ensureConnection = async () => {
     entered.resolve()
-    await delay(10000, undefined, { signal })
-    return []
+    await delay(10000, undefined, { signal: adapter.controller.signal })
   }
-  const waiting = adapter.waitForOneBot(
-    { id: "new", uin: 123456 },
-    {
-      id: "connection",
-      status: { state: "connecting" },
-    },
-  )
+  const waiting = adapter.login({ key: "closing", target: "123456" }, () => assert.fail("卸载后不能回复成功"))
   const rejected = assert.rejects(waiting, { name: "AbortError" })
   await entered.promise
   const closing = adapter.close()

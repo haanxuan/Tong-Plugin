@@ -21,7 +21,6 @@ import {
   connectionSettings,
   connectionFingerprint,
   sameConnection,
-  connectionStatus,
 } from "../core/onebot.js"
 
 export function loginInstanceName(requesterId, date = new Date()) {
@@ -299,50 +298,6 @@ export default class TongAdapter {
     }
   }
 
-  oneBotReady(row, connection) {
-    const status = connectionStatus(connection, row.id)
-    const bot = this.host[row.uin]
-    return status?.instanceId === row.id && status.online !== false &&
-      (status.uin == null || String(status.uin) === String(row.uin)) &&
-      (status.connected ?? (status.state === "connected")) === true &&
-      isOneBotBot(bot) && bot.ws?.readyState === 1 &&
-      String(bot.info?.user_id) === String(row.uin) &&
-      this.host.uin?.some?.(id => String(id) === String(row.uin))
-  }
-
-  async waitForOneBot(row, connection, cancelSignal) {
-    const timeout = AbortSignal.timeout(this.config.oneBot.connectTimeoutSeconds * 1000)
-    const signal = AbortSignal.any([this.controller.signal, timeout, cancelSignal].filter(Boolean))
-    const deadline = Date.now() + this.config.oneBot.connectTimeoutSeconds * 1000
-    let status = connectionStatus(connection, row.id)
-    try {
-      while (Date.now() < deadline) {
-        signal.throwIfAborted()
-        if (this.oneBotReady(row, connection)) return connection
-        if (status?.state === "error")
-          throw new Error(
-            `QQ 已登录，但 OneBot 连接失败：${status.error || "请检查目标地址与令牌"}`,
-          )
-        await delay(
-          Math.min(this.config.pollIntervalMs, Math.max(0, deadline - Date.now())),
-          undefined,
-          { signal },
-        )
-        if (Date.now() >= deadline) break
-        connection = (await this.api.connections({ signal })).find(
-          item => item.id === connection.id,
-        )
-        if (!connection) throw new Error("QQ 已登录，但 OneBot 连接配置已被删除")
-        status = connectionStatus(connection, row.id)
-      }
-    } catch (err) {
-      if (!timeout.aborted || this.controller.signal.aborted || cancelSignal?.aborted) throw err
-    }
-    throw new Error(
-      "QQ 已登录，OneBot 配置已保存，但尚未确认 Yunzai 接入；请检查云崽是否已重启、OneBotv11 入口及连接地址，可用 #Tong状态 查看",
-    )
-  }
-
   login(
     {
       target = "",
@@ -598,25 +553,19 @@ export default class TongAdapter {
           signal = session.signal = AbortSignal.any([this.controller.signal, cancelled.signal])
           await session.hooks?.onChallenge?.(null)
           await session.hooks?.onQr?.(null)
-          await session.hooks?.onState?.({
-            phase: "connecting-onebot",
-            instanceId,
-            profile,
-            uin: String(row.uin || uin || ""),
-            nickname: row.nickname || "",
-          })
-          const connection = await this.ensureConnection(row)
-          await this.waitForOneBot(row, connection, cancelled.signal)
-          // 离线时 OneBot 可以保留心跳，不能用等待前的在线快照或汇总状态报成功。
+          // QQ 核心上线即登录成功。只保存/同步 OneBot 配置，不等待连接或云崽注册。
+          try {
+            await this.ensureConnection(row)
+          } catch (error) {
+            signal.throwIfAborted()
+            this.log("warn", `QQ ${row.uin} 已登录，OneBot 配置同步失败：${error.message}；后台将继续重试`)
+          }
           signal.throwIfAborted()
-          const connections = await this.api.connections({ signal })
-          const current = connections.find(item => item.id === connection.id)
           const rows = await this.api.instances({ signal })
           signal.throwIfAborted()
           const latest = rows.find(item => item.id === instanceId)
           this.checkLoginRow(latest, session)
           if (!latest.online || !latest.uin) throw new Error("QQ 已离线，未确认登录成功")
-          if (!this.oneBotReady(latest, current)) throw new Error("OneBot 或 Yunzai 注册已断开，未确认登录成功")
           await send(this.loginSuccessMessage(rows))
           return latest
         }

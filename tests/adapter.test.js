@@ -633,21 +633,19 @@ test("QR 失败删除对应实例，再次触发重新创建；外部删除后�
   assert.equal(adapter.instanceLocks.size, 0)
 })
 
-test("QQ 在线但 OneBot 未连接时不能提示接入成功", async t => {
-  const { state, adapter } = await fixture(t)
+test("QQ 在线即返回登录成功，OneBot 未连接且云崽尚未注册也保留实例", async t => {
+  const { state, adapter, bot } = await fixture(t)
   state.connected = false
   state.instances.push(instance())
   const messages = []
-  await assert.rejects(
-    adapter.login({ key: "not-connected", target: "123456" }, message => messages.push(message)),
-    /尚未确认 Yunzai 接入/,
-  )
-  assert.equal(
-    messages.some(message => typeof message === "string" && message.includes("登录成功")),
-    false,
-  )
+  const row = await adapter.login({ key: "not-connected", target: "123456" }, message => messages.push(message))
+  assert.equal(row.online, true)
+  assert.deepEqual(messages, ["登录成功，共 1 个账号"])
+  assert.equal(state.connections.length, 1)
+  assert.equal(state.connections[0].status.connected, false)
+  assert.equal(bot[123456], undefined)
   assert.equal(state.instances.length, 1)
-  assert.equal(state.deletes, 0)
+  assert.equal(state.deletes + state.stops, 0)
 })
 
 test("已有账号保持原协议，过滤实例白名单和其他适配器冲突", async t => {
@@ -893,18 +891,19 @@ test("已有成功登录票据的账号重登失败时保留实例与票据", as
   assert.equal(state.deletes, 0)
 })
 
-test("扫码已登录但 OneBot 未接入时保留成功实例", async t => {
+test("扫码成功后 OneBot 尚未连接仍返回成功，不停止或删除账号", async t => {
   const { state, adapter } = await fixture(t)
   state.connected = false
-  await assert.rejects(
-    adapter.login({ key: "ws-timeout" }, message => {
-      if (Array.isArray(message)) Object.assign(state.instances[0], { online: true, uin: 123456 })
-    }),
-    err => err.qqLoggedIn === true && err.message.includes("尚未确认 Yunzai 接入"),
-  )
+  const messages = []
+  const row = await adapter.login({ key: "ws-timeout" }, message => {
+    messages.push(message)
+    if (Array.isArray(message)) Object.assign(state.instances[0], { online: true, uin: 123456 })
+  })
+  assert.equal(row.online, true)
+  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
   assert.equal(state.instances.length, 1)
-  assert.equal(state.instances[0].online, true)
-  assert.equal(state.deletes, 0)
+  assert.equal(state.connections.length, 1)
+  assert.equal(state.deletes + state.stops, 0)
 })
 
 test("发送二维码失败时重新检查状态，不删除刚上线的实例", async t => {
@@ -1012,12 +1011,15 @@ test("登录成功统计所选范围的成功 QQ，排除空实例、失败实�
 test("最终在线状态不可用时禁止回复登录成功，保留账号", async t => {
   const { state, adapter } = await fixture(t)
   state.instances.push(instance())
-  const originalWait = adapter.waitForOneBot.bind(adapter)
-  adapter.waitForOneBot = async (...args) => {
-    await originalWait(...args)
+  const originalEnsure = adapter.ensureConnection.bind(adapter)
+  adapter.ensureConnection = async (...args) => {
+    await originalEnsure(...args)
     adapter.api.instances = async () => {
       throw new Error("统计失败")
     }
+  }
+  globalThis.plugin ??= class {
+    constructor(data) { Object.assign(this, data) }
   }
   const { TongCommand } = await import("../apps/tong.js")
   const command = new TongCommand()
@@ -1373,7 +1375,7 @@ const challenge = (kind, fields = {}) => ({
   ...fields,
 })
 
-test("密码登录创建指定协议实例，直接启动新接口，上线且 OneBot 接入后才报告成功", async t => {
+test("密码登录创建指定协议实例，QQ 上线后报告成功并保存 OneBot 配置", async t => {
   const { adapter, state } = await fixture(t)
   state.onPassword = (row, body) => {
     assert.equal(body.password, passwordRequest.password)
@@ -2241,21 +2243,37 @@ test("密码受理前拒绝验证，迟到的旧受理响应不能覆盖新验�
 for (const [reason, change, error] of [
   ["核心掉线但心跳保留", state => { state.instances[0].online = false }, /已离线/],
   ["任务被其他客户端接管", state => { state.instances[0].loginAttemptId = "other" }, /替换/],
-  ["注册列表已移除账号", (_, bot) => { bot.uin.length = 0 }, /注册已断开/],
-  ["只剩全局连接汇总", state => { delete state.connections[0].status.accounts }, /注册已断开/],
-  ["仅其他实例连接", state => { state.connections[0].status.accounts[0].instanceId = "other" }, /注册已断开/],
-]) test(`OneBot 接入阶段${reason}时不得报成功`, async t => {
-  const { adapter, state, bot } = await fixture(t)
+]) test(`最终 QQ 状态${reason}时不得报成功`, async t => {
+  const { adapter, state } = await fixture(t)
   state.instances.push(instance({ loginAttemptId: "first", hasTickets: true }))
-  const wait = adapter.waitForOneBot.bind(adapter)
-  adapter.waitForOneBot = async (...args) => {
-    const connection = await wait(...args)
-    change(state, bot)
+  const ensure = adapter.ensureConnection.bind(adapter)
+  adapter.ensureConnection = async (...args) => {
+    const connection = await ensure(...args)
+    change(state)
     return connection
   }
   const replies = []
   await assert.rejects(adapter.login({ key: "check", target: "123456" }, reply => replies.push(reply)), error)
   assert.deepEqual(replies, [])
+  assert.equal(state.deletes + state.stops, 0)
+})
+
+for (const [reason, change] of [
+  ["云崽正在重启，账号尚未注册", (_, bot) => { delete bot[123456]; bot.uin.length = 0 }],
+  ["只剩全局连接汇总", state => { delete state.connections[0].status.accounts }],
+  ["暂时没有当前实例的连接状态", state => { state.connections[0].status.accounts[0].instanceId = "other" }],
+]) test(`QQ 已在线，${reason}不影响登录成功`, async t => {
+  const { adapter, state, bot } = await fixture(t)
+  state.instances.push(instance({ hasTickets: true }))
+  const ensure = adapter.ensureConnection.bind(adapter)
+  adapter.ensureConnection = async (...args) => {
+    const connection = await ensure(...args)
+    change(state, bot)
+    return connection
+  }
+  const replies = []
+  assert.equal((await adapter.login({ key: "check", target: "123456" }, reply => replies.push(reply))).online, true)
+  assert.deepEqual(replies, ["登录成功，共 1 个账号"])
   assert.equal(state.deletes + state.stops, 0)
 })
 
@@ -2337,4 +2355,41 @@ test("异步自动验证不得提交给后继登录或同次登录的新挑战",
   assert.equal(state.requests.some(r => r.path.endsWith("/verification") && r.method === "POST"), false)
   await adapter.cancelLogin(passwordRequest.key)
   await login
+})
+
+
+test("连续登录失败回收每个新建临时实例，保留历史和全局 OneBot 配置", async t => {
+  const { adapter, state } = await fixture(t)
+  const history = instance({ id: "history", online: false, hasTickets: true })
+  const connection = { id: "global", instanceId: "*", name: "保留连接" }
+  state.instances.push(history)
+  state.connections.push(connection)
+  state.qrStatus = 409
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(adapter.login({ key: "repeat-failure" }, () => {}), /QR_CANCELLED/)
+    assert.deepEqual(state.instances, [history])
+    assert.deepEqual(state.connections, [connection])
+    assert.equal(adapter.instanceLocks.size, 0)
+    assert.equal(adapter.pending.size, 0)
+  }
+  assert.equal(state.creates, 5)
+  assert.equal(state.deletes, 5)
+  assert.ok(state.requests.filter(request => request.method === "DELETE").every(request => request.attemptId))
+})
+
+test("QQ 上线后 OneBot 配置写入返回错误仍报成功，保留已保存连接供后台重试", async t => {
+  const { adapter, state, bot } = await fixture(t)
+  state.instances.push(instance())
+  state.timeout = true
+  const messages = []
+  const row = await adapter.login({ key: "onebot-config-failure", target: "123456" }, message => messages.push(message))
+  assert.equal(row.online, true)
+  assert.deepEqual(messages, ["登录成功，共 1 个账号"])
+  assert.equal(state.connections.length, 1)
+  assert.equal(state.deletes + state.stops, 0)
+  assert.ok(bot.logs.some(log => log.level === "warn" && log.message.includes("OneBot 配置同步失败")))
+  state.timeout = false
+  const saved = structuredClone(state.connections)
+  await adapter.syncAccounts()
+  assert.deepEqual(state.connections, saved)
 })

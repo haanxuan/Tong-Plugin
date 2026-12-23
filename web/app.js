@@ -506,7 +506,7 @@
     const result = state.invalid ? "expired" : state.snapshot?.state
     $("result-stage").dataset.result = result || "online"
     const copy = {
-      online: ["✓", "登录成功", latestMessage() || "QQ 已登录并接入 Yunzai，现在可以关闭页面了"],
+      online: ["✓", "登录成功", latestMessage() || "QQ 已登录，OneBot 会自动连接，现在可以关闭页面了"],
       failed: ["!", "登录未完成", latestMessage() || "本次登录失败，请重新尝试"],
       cancelled: ["−", "已取消登录", latestMessage() || "本次登录已取消，你可以随时重新开始"],
       expired: ["↻", state.invalid ? "登录会话已失效" : "登录已超时", "请重新发起扫码或密码登录"],
