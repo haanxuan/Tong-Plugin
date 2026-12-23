@@ -55,7 +55,7 @@
             <option value="Mac">Mac</option>
           </select>
           <details class="advanced" id="qr-options">
-            <summary>恢复已有账号（可选）</summary>
+            <summary>指定 QQ 号或实例（可选）</summary>
             <div class="details-body">
               <label for="qr-target">QQ 号或实例 ID</label>
               <input id="qr-target" name="target" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="留空将自动新建登录实例">
@@ -191,6 +191,7 @@
           <button type="button" class="text-button" id="refresh-session">立即重试</button>
         </p>
         <p class="feedback" id="action-feedback" role="status" hidden></p>
+        <button type="button" class="text-button" id="restart-session">重新登录</button>
         <button type="button" class="cancel-button" id="cancel-session">取消本次登录</button>
         <details class="login-details" id="login-details">
           <summary>查看登录记录</summary>

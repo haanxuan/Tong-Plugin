@@ -264,7 +264,7 @@ test("扫码接口阻塞仍受登录等待时限约束并完成清理", { timeou
     return [row]
   }
   adapter.api.create = async () => row
-  adapter.api.command = async () => {}
+  adapter.api.command = async () => ({ loginAttemptId: "blocked-poll" })
   await assert.rejects(
     adapter.login({ key: "new" }, () => {}),
     /扫码等待超时/,

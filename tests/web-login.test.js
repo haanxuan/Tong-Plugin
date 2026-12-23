@@ -61,6 +61,7 @@ async function createMockTong(t) {
     instances: [],
     connections: [],
     creates: 0,
+    attempts: 0,
     starts: 0,
     stops: 0,
     deletes: 0,
@@ -74,7 +75,9 @@ async function createMockTong(t) {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined
-    const pathname = req.url.replace(/^\/admin\/api/, "")
+    const url = new URL(req.url, `http://${req.headers.host}`)
+    const pathname = url.pathname.replace(/^\/admin\/api/, "")
+    const attemptId = url.searchParams.get("loginAttemptId")
     const json = (value, status = 200) => {
       res.writeHead(status, { "content-type": "application/json" })
       res.end(JSON.stringify(value))
@@ -88,6 +91,7 @@ async function createMockTong(t) {
       state.creates++
       const row = {
         id: `inst-${state.creates}`,
+        pendingLogin: true,
         displayName: body.displayName,
         profile: body.profile,
         uin: 0,
@@ -99,13 +103,15 @@ async function createMockTong(t) {
         error: null,
       }
       state.instances.push(row)
-      return json(row, 201)
+      return json({ ...row, cleanupId: `cleanup-${row.id}` }, 201)
     }
     const instMatch = /^\/instances\/([^/]+)(?:\/(.+))?$/.exec(pathname)
     if (instMatch) {
       const row = state.instances.find(item => item.id === instMatch[1])
       if (!row) return json({ error: { code: "ACCOUNT_NOT_FOUND" } }, 404)
       const action = instMatch[2]
+      if (!["start", "password-login"].includes(action) && attemptId !== (row.loginAttemptId || `cleanup-${row.id}`))
+        return json({ error: { code: "LOGIN_ATTEMPT_CHANGED" } }, 409)
       if (!action && req.method === "DELETE") {
         state.deletes++
         state.instances = state.instances.filter(item => item.id !== row.id)
@@ -114,6 +120,7 @@ async function createMockTong(t) {
       }
       if (action === "start" && req.method === "POST") {
         state.starts++
+        row.loginAttemptId = `attempt-${++state.attempts}`
         row.connected = true
         row.state = "waiting-for-scan"
         return json(row)
@@ -136,9 +143,10 @@ async function createMockTong(t) {
       if (action === "password-login" && req.method === "POST") {
         state.passwordStarts++
         row.uin = Number(body.uin)
+        row.loginAttemptId = `attempt-${++state.attempts}`
         row.connected = true
         row.state = state.challenge ? "waiting-for-verification" : "authenticating"
-        return json(row)
+        return json({ ...row, loginAttemptId: row.loginAttemptId })
       }
       if (action === "verification" && req.method === "GET") {
         return json({ challenge: state.challenge })
@@ -156,7 +164,10 @@ async function createMockTong(t) {
         revision: 1,
         ...body,
         hasAccessToken: Boolean(body.accessToken),
-        status: { connected: true, state: "connected" },
+        status: {
+          connected: true, state: "connected",
+          accounts: state.instances.map(row => ({ instanceId: row.id, uin: row.uin, connected: true })),
+        },
       }
       delete conn.accessToken
       state.connections.push(conn)
@@ -434,6 +445,7 @@ test("网页扫码登录通过 SSE 实时推送二维码、刷新、扫码确认
   state.instances[0].online = true
   state.instances[0].state = "online"
   host[123456] = registeredBot(123456)
+  host.uin.push(123456)
 
   const snapshots = await streamPromise
   assert.ok(snapshots.some(item => item.state === "waiting-qr" && item.qr?.dataUrl?.startsWith("data:image/png;base64,")))
@@ -536,6 +548,7 @@ test("网页密码登录支持滑块手动提交、设备选择、手机扫码�
       row.nickname = "密码登录用户"
       row.state = "online"
       host[123456] = registeredBot(123456)
+      host.uin.push(123456)
     }
   }
 
@@ -547,15 +560,7 @@ test("网页密码登录支持滑块手动提交、设备选择、手机扫码�
     })
   ).json()
 
-  // 同 QQ 并发登录返回 409
-  const duplicate = await fetch(`${web.address.url}/api/sessions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode: "password", uin: "123456", password: "pwd 123" }),
-  })
-  assert.equal(duplicate.status, 409)
-
-  // Step 1: 滑块验证
+  // 下面继续验证当前网页会话的完整多步流程。重复登录替换由独立回归覆盖。
   await until(() => web.sessions.get(created.id)?.challenge?.id === "c-1")
   const snap1 = await (
     await fetch(`${web.address.url}/api/sessions/${created.id}`, {
@@ -617,6 +622,42 @@ test("网页密码登录支持滑块手动提交、设备选择、手机扫码�
     { id: "c-2", answer: { kind: "continue" } },
     { id: "c-3", answer: { kind: "sms", code: "012345" } },
   ])
+})
+
+test("网页同 QQ 新会话替换未完成旧会话", async t => {
+  const { state, baseUrl } = await createMockTong(t)
+  const host = makeHost()
+  const config = validateConfig({
+    baseUrl,
+    username: "admin",
+    password: "secret",
+    pollIntervalMs: 100,
+    loginTimeoutSeconds: 5,
+    webLogin: { enabled: true, host: "127.0.0.1", port: 8082 },
+  })
+  const adapter = new TongAdapter(config, host)
+  adapter.runSync = async () => {}
+  adapter.load()
+  t.after(() => adapter.close())
+  const web = new TongWebLoginServer(adapter, config.webLogin)
+  await web.start(0)
+  t.after(() => web.stop())
+
+  const create = body =>
+    fetch(`${web.address.url}/api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  const firstResponse = await create({ mode: "password", uin: "123456", password: "first" })
+  const first = await firstResponse.json()
+  await until(() => state.passwordStarts === 1)
+  const secondResponse = await create({ mode: "password", uin: "123456", password: "second" })
+  assert.equal(secondResponse.status, 201)
+  const second = await secondResponse.json()
+  await until(() => web.sessions.get(first.id)?.state === "cancelled")
+  assert.equal(web.sessions.has(second.id), true)
+  assert.match(web.sessions.get(first.id).messages.at(-1).text, /新的登录请求替换/)
 })
 
 test("TongRuntime 支持按独立监听地址端口启动、热更新切换端口、端口冲突容错与卸载释放", async t => {
@@ -721,6 +762,7 @@ test("网页密码登录支持滑块自动获取 Ticket 并自动继续上线", 
     row.nickname = "自动滑块用户"
     row.state = "online"
     host[654321] = registeredBot(654321)
+    host.uin.push(654321)
   }
 
   const created = await (

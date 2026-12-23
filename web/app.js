@@ -253,6 +253,8 @@
     $("session-support").hidden = !state.session || state.creating || state.access
     $("cancel-session").hidden = !state.session || Boolean(finished())
     $("cancel-session").disabled = state.cancelBusy || snapState === "connecting-onebot"
+    $("restart-session").hidden = $("cancel-session").hidden || snapState === "connecting-onebot"
+    $("restart-session").disabled = state.cancelBusy || state.inputBusy
     $("cancel-session").textContent = state.cancelBusy ? "正在取消…" : "取消本次登录"
     $("connection-notice").hidden =
       !state.session || Boolean(finished()) || !["retrying", "offline"].includes(state.connection)
@@ -506,7 +508,7 @@
     const copy = {
       online: ["✓", "登录成功", latestMessage() || "QQ 已登录并接入 Yunzai，现在可以关闭页面了"],
       failed: ["!", "登录未完成", latestMessage() || "本次登录失败，请重新尝试"],
-      cancelled: ["−", "已取消登录", "本次登录已取消，你可以随时重新开始"],
+      cancelled: ["−", "已取消登录", latestMessage() || "本次登录已取消，你可以随时重新开始"],
       expired: ["↻", state.invalid ? "登录会话已失效" : "登录已超时", "请重新发起扫码或密码登录"],
     }[result]
     if (!copy) return
@@ -685,8 +687,9 @@
     }
   }
 
-  async function cancelSession() {
+  async function cancelSession(restart = false) {
     if (!state.session || finished() || state.cancelBusy) return
+    const session = state.session
     state.cancelBusy = true
     setFeedback("")
     render()
@@ -695,8 +698,11 @@
         method: "DELETE",
         token: state.session.secret,
       })
-      applySnapshot(data)
+      if (session !== state.session) return
+      if (restart && data.state === "cancelled") resetToLogin()
+      else applySnapshot(data)
     } catch (err) {
+      if (session !== state.session) return
       if (err.status === 401 || err.status === 404) return invalidate()
       setFeedback(err.message)
     } finally {
@@ -871,6 +877,7 @@
       $("toggle-password").setAttribute("aria-label", show ? "隐藏密码" : "显示密码")
     })
     $("retry-service").addEventListener("click", () => checkHealth())
+    $("restart-session").addEventListener("click", () => cancelSession(true))
     $("cancel-session").addEventListener("click", () => cancelSession())
     $("refresh-session").addEventListener("click", () => refreshSession())
     $("new-login").addEventListener("click", () => resetToLogin())

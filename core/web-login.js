@@ -377,24 +377,27 @@ export default class TongWebLoginServer {
       if (/^[1-9][0-9]{3,9}$/.test(target)) uin = target
     }
 
+    // 同一 QQ 或明确目标的新网页登录立即结束旧页面；实际登录互斥仍由适配器和后端复核。
+    const replaced = [...this.sessions.values()].filter(item =>
+      !terminalStates.has(item.state) && item.state !== "connecting-onebot" &&
+      ((uin && item.uin === uin) || (target && item.target === target)),
+    )
+    for (const previous of replaced)
+      this.cancelRecord(previous, "cancelled", "已由新的登录请求替换")
+
     this.sweep()
-    if (
-      uin &&
-      [...this.sessions.values()].some(
-        item => !terminalStates.has(item.state) && (item.uin === uin || item.target === uin),
-      )
-    )
-      throw httpError(409, "该 QQ 正在网页登录中，请返回原页面查看进度")
-    if (
-      target &&
-      !uin &&
-      [...this.sessions.values()].some(
-        item => !terminalStates.has(item.state) && item.target === target,
-      )
-    )
-      throw httpError(409, "该实例正在网页登录中，请返回原页面查看进度")
-    if (this.sessions.size >= this.settings.maxSessions)
-      throw httpError(429, "网页登录会话已满，请稍后再试")
+    // 终态记录保留给旧页面查看，容量不足时先回收它们。
+    if (this.sessions.size >= this.settings.maxSessions) {
+      const finished = [...this.sessions.values()].find(item => terminalStates.has(item.state))
+      if (finished) this.sessions.delete(finished.id)
+      else {
+        const previous = [...this.sessions.values()].find(item => item.state !== "connecting-onebot" &&
+          ((uin && item.uin === uin) || (target && item.target === target)))
+        if (!previous) throw httpError(429, "网页登录会话已满，请稍后再试")
+        this.cancelRecord(previous, "cancelled", "已由新的登录请求替换")
+        this.sessions.delete(previous.id)
+      }
+    }
 
     const id = randomBytes(16).toString("hex")
     const secret = randomBytes(32).toString("base64url")
@@ -432,6 +435,9 @@ export default class TongWebLoginServer {
     let lastPhase = ""
     let lastChallengeKey = ""
     const hooks = {
+      checkActive: () => {
+        if (terminalStates.has(record.state)) throw new DOMException("登录已结束", "AbortError")
+      },
       onState: async info => {
         if (terminalStates.has(record.state)) return
         if (info.uin) record.uin = String(info.uin)
@@ -471,7 +477,7 @@ export default class TongWebLoginServer {
           updatedAt: Date.now(),
         }
         record.challenge = null
-        record.state = info.state === "waiting-for-confirm" ? "waiting-confirm" : "waiting-qr"
+        record.state = ["waiting-for-confirmation", "waiting-for-confirm"].includes(info.state) ? "waiting-confirm" : "waiting-qr"
         this.message(
           record,
           firstQr
@@ -534,6 +540,7 @@ export default class TongWebLoginServer {
             requesterId: uin || "Web",
             hooks,
             stopOnCancel: true,
+            scan: mode === "qr",
           },
           send,
         ),
@@ -549,12 +556,9 @@ export default class TongWebLoginServer {
     } catch (err) {
       password = undefined
       if (terminalStates.has(record.state)) return
-      const text =
-        err?.name === "AbortError"
-          ? "登录任务已中止"
-          : translateStatus(err)
-      this.message(record, text)
-      this.finish(record, "failed")
+      const cancelled = err?.name === "AbortError"
+      this.message(record, cancelled ? err.message || "登录任务已中止" : translateStatus(err))
+      this.finish(record, cancelled ? "cancelled" : "failed")
     }
   }
 

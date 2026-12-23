@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import TongApi from "../core/api.js"
+import { duplicateLogin, selectInstance } from "../core/login.js"
 import { resolveProtocol } from "../core/config.js"
 import {
   verificationAnswer,
@@ -29,6 +30,21 @@ export function loginInstanceName(requesterId, date = new Date()) {
   return `${qq} - ${time}`
 }
 
+// 消息已经交给外部适配器后无法撤回，但取消登录不能依赖其回复 Promise 结束。
+async function sendUntilCancelled(send, message, signal) {
+  signal.throwIfAborted()
+  let abort
+  const cancelled = new Promise((_, reject) => {
+    abort = () => reject(signal.reason)
+    signal.addEventListener("abort", abort, { once: true })
+  })
+  try {
+    return await Promise.race([send(message), cancelled])
+  } finally {
+    signal.removeEventListener("abort", abort)
+  }
+}
+
 // 只管理账号登录和 OneBot 配置；消息及 Bot[QQ] 完全由 Yunzai OneBotv11 适配器负责。
 export default class TongAdapter {
   id = "Tong"
@@ -38,9 +54,10 @@ export default class TongAdapter {
   active = false
   pending = new Map()
   loginTasks = new Map()
-  loginResumes = new Map()
+  loginQueue = Promise.resolve()
   loginMessages = new Map()
-  instanceLocks = new Set()
+  instanceLocks = new Map()
+  loginFlows = new Set()
   verifications = new Map()
   connectionTasks = new Map()
   botRefs = new Map()
@@ -234,12 +251,12 @@ export default class TongAdapter {
           item.instanceId === "*" &&
           (matchesName(item) || (cached && item.id === cached.id && item.name === cached.name)),
       )
-      const legacy = connections.filter(item => item.instanceId !== "*" && matchesName(item))
-      const legacyKindConflict = !own && legacy.some(item => item.kind !== "reverse_ws")
-      if ((own && own.kind !== "reverse_ws") || legacyKindConflict)
+      if (own && own.kind !== "reverse_ws")
         throw new Error(`连接名 ${body.name} 已被其他连接类型使用，请更换 oneBot.name`)
-      const legacyReverse = legacy.filter(item => item.kind === "reverse_ws")
-      const target = own ?? legacyReverse[0]
+      // 实例级同名连接不等于插件拥有的全局连接，不自动迁移、覆盖或删除。
+      if (!own && connections.some(item => item.instanceId !== "*" && matchesName(item)))
+        throw new Error(`存在同名实例连接 ${body.name}，已保留原配置，请在管理台确认后配置全局连接`)
+      const target = own
       if (
         !target &&
         connections.some(item => item.instanceId === "*" && item.kind === "reverse_ws")
@@ -263,13 +280,8 @@ export default class TongAdapter {
         revision: result.revision,
         fingerprint: connectionFingerprint(body),
       })
-      if (!unchanged) {
-        const action = target ? (target.instanceId === "*" ? "更新" : "迁移") : "创建"
-        this.log("info", `Tong.Bot 全局 OneBot 反向 WS 配置已${action}`)
-      }
-      // 旧版插件为每个 QQ 创建同名连接；迁移到 * 后删除重复项，避免全局与账号级连接并行收消息。
-      for (const item of legacyReverse)
-        if (item.id !== result.id) await this.api.deleteConnection(item.id, item.revision, signal)
+      if (!unchanged)
+        this.log("info", `Tong.Bot 全局 OneBot 反向 WS 配置已${target ? "更新" : "创建"}`)
       return result
     }
     try {
@@ -287,6 +299,17 @@ export default class TongAdapter {
     }
   }
 
+  oneBotReady(row, connection) {
+    const status = connectionStatus(connection, row.id)
+    const bot = this.host[row.uin]
+    return status?.instanceId === row.id && status.online !== false &&
+      (status.uin == null || String(status.uin) === String(row.uin)) &&
+      (status.connected ?? (status.state === "connected")) === true &&
+      isOneBotBot(bot) && bot.ws?.readyState === 1 &&
+      String(bot.info?.user_id) === String(row.uin) &&
+      this.host.uin?.some?.(id => String(id) === String(row.uin))
+  }
+
   async waitForOneBot(row, connection, cancelSignal) {
     const timeout = AbortSignal.timeout(this.config.oneBot.connectTimeoutSeconds * 1000)
     const signal = AbortSignal.any([this.controller.signal, timeout, cancelSignal].filter(Boolean))
@@ -295,14 +318,7 @@ export default class TongAdapter {
     try {
       while (Date.now() < deadline) {
         signal.throwIfAborted()
-        const bot = this.host[row.uin]
-        if (
-          (status?.connected === true || status?.state === "connected") &&
-          bot?.adapter?.name === "OneBotv11" &&
-          bot.ws?.readyState === 1 &&
-          String(bot.info?.user_id) === String(row.uin)
-        )
-          return connection
+        if (this.oneBotReady(row, connection)) return connection
         if (status?.state === "error")
           throw new Error(
             `QQ 已登录，但 OneBot 连接失败：${status.error || "请检查目标地址与令牌"}`,
@@ -336,51 +352,79 @@ export default class TongAdapter {
       key,
       requesterId,
       messageKey,
+      receipt,
       messageTtl = 300000,
       hooks,
       stopOnCancel = false,
+      scan = false,
     },
     send,
   ) {
     this.load()
     if (!this.active) return Promise.reject(new Error("Tong 插件已禁用，请在配置中启用"))
-    const now = Date.now()
-    for (const [id, expires] of this.loginMessages)
-      if (expires <= now) this.loginMessages.delete(id)
-    if (messageKey) {
-      // 在第一个异步操作前占用消息，其他 Bot 的副本不回复、不复用回调。
-      if (this.loginMessages.has(messageKey)) return Promise.resolve()
-      if (this.loginMessages.size >= 1024)
-        this.loginMessages.delete(this.loginMessages.keys().next().value)
-      this.loginMessages.set(messageKey, now + messageTtl)
-    }
-    const request = { target, protocol, uin, password, key, requesterId, hooks, stopOnCancel }
-    if (this.loginResumes.has(key)) return this.loginResumes.get(key)
-    if (this.pending.has(key)) {
-      const session = this.loginTasks.get(key)
-      if (!session) return this.pending.get(key)
-      const resume = this.resumeLogin(request, send, session).finally(() => {
-        if (this.loginResumes.get(key) === resume) this.loginResumes.delete(key)
-      })
-      this.loginResumes.set(key, resume)
-      return resume
-    }
-    return this.startLogin(request, send)
+    if (duplicateLogin(this.loginMessages, messageKey, receipt, messageTtl)) return Promise.resolve()
+    const request = { target, protocol, uin, password, key, requesterId, hooks, stopOnCancel, scan }
+    // 只排队处理选实例和交接。网络登录、扫码、等待验证在队列外独立进行。
+    const launch = this.loginQueue.then(() => this.prepareLogin(request, send))
+    this.loginQueue = launch.then(() => {}, () => {})
+    return launch.then(({ task }) => task)
   }
 
-  startLogin(request, send) {
-    this.controller.signal.throwIfAborted()
+  async prepareLogin(request, send) {
     const { key, target, protocol, uin, password, hooks, stopOnCancel } = request
+    const signal = this.controller.signal
+    signal.throwIfAborted()
+    hooks?.checkActive?.()
+    const passwordLogin = password !== undefined
+    if (passwordLogin && (!/^[1-9][0-9]{3,9}$/.test(String(uin)) || Number(uin) > 0xffffffff ||
+      typeof password !== "string" || !password || password.includes("\0") || Buffer.byteLength(password) > 256))
+      throw new Error("请输入有效 QQ 号和 1～256 个 UTF-8 字节的密码")
+    const lookup = target || (passwordLogin ? String(uin) : "")
+    const requested = protocol || passwordLogin
+      ? resolveProtocol(protocol || this.config.defaultProtocol)
+      : undefined
+    const rows = await this.api.instances({ signal })
+    const row = selectInstance(rows, lookup, { profile: requested, selected: item => this.selected(item) })
+    if (!row && this.config.instanceIds.length)
+      throw new Error("已配置实例白名单，请先在管理台创建实例并加入 instanceIds")
+    const targetUin = /^[1-9][0-9]{3,9}$/.test(target) ? String(target) : ""
+    if (Number(targetUin) > 0xffffffff) throw new Error("请输入有效 QQ 号")
+    if (passwordLogin && ((row?.uin && String(row.uin) !== String(uin)) || (targetUin && targetUin !== String(uin))))
+      throw new Error("登录 QQ 与目标账号不一致")
+    const owner = String(row?.uin || targetUin || (passwordLogin ? uin : ""))
+    if (owner) this.ensureSlotFree(owner)
+    const profile = row?.profile ?? requested ?? resolveProtocol(this.config.defaultProtocol)
+    const previous = [...this.loginTasks.values()].filter(old => old.key === key ||
+      (owner && old.owner === owner) || (row && old.instanceId === row.id))
+    hooks?.checkActive?.()
+    for (const old of previous) {
+      // 同实例直接交给后端原子替换，禁止旧任务再发 stop 或删除该实例。
+      old.handoff = Boolean(row && old.instanceId === row.id)
+      old.restarting = true
+      // 跨实例交接先派发受保护的停止请求，不依赖旧任务的回复/钩子返回。
+      const current = rows.find(item => item.id === old.instanceId)
+      if (!old.handoff && old.attemptId && current?.loginAttemptId === old.attemptId &&
+        current.connected && !current.online && !current.transferSuspended) {
+        old.stopTask = this.api.command(old.instanceId, "stop", AbortSignal.timeout(5000), old.attemptId)
+          .then(() => null, error => error)
+      }
+      this.loginTasks.delete(old.key)
+      old.controller.abort(new DOMException("已由新的登录请求替换", "AbortError"))
+    }
+    // 不等待旧任务退出。其清理请求由后端按编号裁定，不得占住其他账号的队列。
+    signal.throwIfAborted()
+    hooks?.checkActive?.()
     const controller = new AbortController()
     const session = {
-      target,
-      protocol,
+      owner,
+      profile,
       uin,
-      passwordLogin: password !== undefined,
+      passwordLogin,
+      created: false,
       controller,
       signal: AbortSignal.any([this.controller.signal, controller.signal]),
       key,
-      send,
+      send: message => sendUntilCancelled(send, message, session.signal),
       hooks: hooks || null,
       stopOnCancel: Boolean(stopOnCancel),
       busy: false,
@@ -388,90 +432,17 @@ export default class TongAdapter {
     }
     this.loginTasks.set(key, session)
     const promise = this.loginFlow(
-      { ...request, requestedAt: new Date() },
-      message => session.send(message),
+      { ...request, row, requestedAt: new Date() },
+      session.send,
       session,
     ).finally(() => {
+      this.loginFlows.delete(promise)
       if (this.pending.get(key) === promise) this.pending.delete(key)
       if (this.loginTasks.get(key) === session) this.loginTasks.delete(key)
     })
+    this.loginFlows.add(promise)
     this.pending.set(key, promise)
-    return promise
-  }
-
-  async resumeLogin(request, send, session) {
-    this.controller.signal.throwIfAborted()
-    const sameTarget =
-      !request.target ||
-      [session.target, session.instanceId, String(session.uin)].includes(request.target)
-    const sameProtocol =
-      !request.protocol ||
-      resolveProtocol(request.protocol) ===
-        (session.profile ?? resolveProtocol(session.protocol ?? this.config.defaultProtocol))
-    const sameMethod =
-      request.password === undefined ||
-      (session.passwordLogin && String(request.uin) === String(session.uin))
-    if (!sameTarget || !sameProtocol || !sameMethod)
-      return this.restartLogin(request, send, session, false)
-    if (session.signal.aborted) return this.restartLogin(request, send, session)
-    // 仍在准备阶段时不发过渡提示，首个二维码或验证提示会紧随其后。
-    if (!session.ready) {
-      session.send = send
-      return
-    }
-    const signal = AbortSignal.any([
-      this.controller.signal,
-      AbortSignal.timeout(this.config.requestTimeoutMs),
-    ])
-    const row = (await this.api.instances({ signal })).find(item => item.id === session.instanceId)
-    if (this.loginTasks.get(request.key) !== session)
-      return this.restartLogin(request, send, session)
-    if (!row || row.error || row.transferSuspended || (!row.online && !row.connected))
-      return this.restartLogin(request, send, session)
-    let message
-    if (row.online) message = "QQ 已登录，正在确认 OneBot 接入"
-    else if (!session.busy) {
-      if (session.passwordLogin && row.state?.startsWith("waiting-for-")) {
-        const { challenge } = await this.api.verification(row.id, signal)
-        if (
-          !challenge &&
-          session.challengeExpiresAt <= Date.now() &&
-          session.submittedId !== session.challengeId
-        )
-          return this.restartLogin(request, send, session)
-        if (challenge) {
-          if (challenge.expiresAt <= Date.now()) return this.restartLogin(request, send, session)
-          session.challengeId = challenge.id
-          session.challengeExpiresAt = challenge.expiresAt
-          if (challenge.kind === "captcha" && this.config.captchaAuto && !session.captcha?.error) {
-            const running = session.captcha?.id === challenge.id
-            message = captchaAutoMessage(challenge, session.uin, this.config.captchaPageBase)
-            // 轮询中只重发链接；尚未轮询时由本条回复给出链接，轮询不再重复推送。
-            if (!running) this.watchCaptcha(session, challenge, signal, { notify: false })
-          } else {
-            const fallback = this.captchaFallback(session)
-            message = await verificationMessage(challenge, session.uin)
-            if (fallback) message = `${fallback}\n${message}`
-          }
-        }
-      }
-      if (
-        !message &&
-        (!session.passwordLogin || ["waiting-for-scan", "waiting-for-confirm"].includes(row.state))
-      ) {
-        let qr
-        try {
-          qr = await this.api.qr(row.id, signal)
-        } catch (err) {
-          if (err.status === 404 || err.status === 409)
-            return this.restartLogin(request, send, session)
-          throw err
-        }
-        if (qr) message = ["机器人QQ 摄像头 扫码登录", { type: "image", file: qr }]
-      }
-    }
-    session.send = send
-    if (message) return send(message)
+    return { task: promise }
   }
 
   // 登录任务内查询第三方 Ticket：确认接口空闲后提示验证页，再用 ticket/randstr 自动提交。
@@ -546,8 +517,8 @@ export default class TongAdapter {
               captchaAutoMessage(challenge, session.uin, this.config.captchaPageBase),
             )
           }
-          if (session.captcha === task)
-            await this.verifyLogin(session.key, `${answer.ticket} ${answer.randstr}`, session.send)
+          if (!signal.aborted && session.captcha === task)
+            await this.verifyLogin(session.key, `${answer.ticket} ${answer.randstr}`, session.send, session, challenge.id)
           return
         }
         // status "0" 表示当前空闲，此时再让用户打开验证页。
@@ -569,129 +540,62 @@ export default class TongAdapter {
     session.captcha = null
     return error ? `自动获取 Ticket 失败（${error}），请手动完成验证。` : ""
   }
-  async restartLogin(request, send, session, same = true) {
-    session.restarting = true
-    session.controller.abort(new DOMException("旧登录任务已结束，正在重新开始", "AbortError"))
-    await this.pending.get(request.key)?.catch(() => {})
-    this.controller.signal.throwIfAborted()
-    if (session.cleanupError)
-      throw new Error(`旧登录任务清理失败，无法重新开始：${session.cleanupError.message}`)
-    if (same && session.passwordLogin && request.password === undefined)
-      return send("原密码登录任务已结束，请重新发送 #QQ登录QQ号:密码")
-    let target = request.target
-    if (same) {
-      const rows = await this.api.instances({ signal: this.controller.signal })
-      const row = rows.find(item => item.id === session.instanceId)
-      if (!target) target = row?.id ?? ""
-      else if (!row && [session.instanceId, session.target].includes(target)) target = ""
-    }
-    await send("原登录任务已结束，正在重新开始登录")
-    const login = this.startLogin(
-      { ...request, target, protocol: request.protocol ?? (same ? session.profile : undefined) },
-      send,
-    )
-    this.loginResumes.delete(request.key)
-    return login
-  }
-
-  async loginFlow(
-    { target, protocol, uin, password, key, requesterId, requestedAt },
-    send,
-    session,
-  ) {
+  async loginFlow({ row, scan, uin, password, key, requesterId, requestedAt }, send, session) {
     const passwordLogin = password !== undefined
-    if (
-      passwordLogin &&
-      (!/^[1-9][0-9]{3,9}$/.test(String(uin)) ||
-        typeof password !== "string" ||
-        !password ||
-        password.includes("\0") ||
-        Buffer.byteLength(password) > 256)
-    )
-      throw new Error("请输入有效 QQ 号和 1～256 个 UTF-8 字节的密码")
-    let signal = this.controller.signal
+    const { profile } = session
+    let signal = session.signal
     let timeout
-    const rows = await this.api.instances({ signal })
-    const lookup = target || (passwordLogin ? String(uin) : "")
-    const matches = lookup
-      ? rows.filter(row => row.id === lookup || String(row.uin) === lookup)
-      : []
-    const requestedProfile = protocol ? resolveProtocol(protocol) : undefined
-    let row =
-      matches.find(row => !requestedProfile || row.profile === requestedProfile) ?? matches[0]
-    if (target && !row && !passwordLogin) throw new Error("未找到对应账号，请查看 #Tong账号")
-    if (passwordLogin) this.ensureSlotFree(uin)
-    const profile = protocol
-      ? resolveProtocol(protocol)
-      : (row?.profile ?? resolveProtocol(this.config.defaultProtocol))
-    if (row && row.profile !== profile)
-      throw new Error("已有实例不能跨协议复用；请用 #QQ登录 协议 新建实例")
-    session.profile = profile
-    let created = false
     if (!row) {
-      if (this.config.instanceIds.length)
-        throw new Error("已配置实例白名单，请先在管理台创建实例并加入 instanceIds")
-      created = true
-      row = await this.api.create(loginInstanceName(requesterId, requestedAt), profile, signal)
+      // 创建是写操作，等待返回实例 ID 才能安全回收被替换的空实例。
+      row = await this.api.create(loginInstanceName(requesterId, requestedAt), profile, this.controller.signal)
+      session.created = true
+      session.cleanupId = row.cleanupId
     }
-    if (!this.selected(row)) throw new Error("此实例不在 instanceIds 中")
-    if (row.transferSuspended) throw new Error("实例已迁移并挂起，请先在管理台处理恢复")
-    if (row.uin) this.ensureSlotFree(row.uin)
     const instanceId = row.id
-    if (this.instanceLocks.has(instanceId))
-      throw new Error("此实例正在登录，请等待当前登录任务结束")
-    if (passwordLogin && row.uin && String(row.uin) !== String(uin))
-      throw new Error("登录 QQ 与目标账号不一致")
-    if (passwordLogin && !row.online && row.connected)
-      throw new Error("此实例已有登录任务，请先在 Tong.Bot 管理台停止")
-    this.instanceLocks.add(instanceId)
-    const previouslyLoggedIn = Boolean(row.online || row.hasTickets)
+    this.instanceLocks.set(instanceId, session)
     let qqLoggedIn = Boolean(row.online)
     const cancelled = session.controller
     session.instanceId = instanceId
-    signal = session.signal
-    let passwordAttempted = false
-    if (passwordLogin) this.verifications.set(key, session)
-    await session.hooks?.onState?.({
-      phase: passwordLogin ? "authenticating" : "waiting-qr",
-      instanceId,
-      profile,
-      uin: row.uin ? String(row.uin) : String(uin || ""),
-      nickname: row.nickname || "",
-    })
+    const attached = Boolean(row.online)
+    if (attached) session.attemptId = row.loginAttemptId
     try {
-      if (passwordLogin) {
-        try {
-          if (!row.online) {
-            passwordAttempted = true
-            try {
-              await this.api.passwordLogin(instanceId, String(uin), password, signal)
-            } catch (err) {
-              // 明确被服务端拒绝时，不能停止其他调用已启动的登录任务。
-              if (err.status >= 400 && err.status < 500) passwordAttempted = false
-              throw err
-            }
-          }
-        } finally {
-          password = undefined
-        }
-      } else if (!row.online && !row.connected) await this.api.command(instanceId, "start", signal)
+      signal.throwIfAborted()
+      await session.hooks?.onState?.({
+        phase: passwordLogin ? "authenticating" : "waiting-qr",
+        instanceId, profile, uin: session.owner, nickname: row.nickname || "",
+      })
+      signal.throwIfAborted()
+      if (!row.online) {
+        const renew = row.hasTickets && (scan || row.pendingLogin ||
+          ["fetching-qr", "waiting-for-scan", "waiting-for-confirm", "waiting-for-confirmation"].includes(row.state) ||
+          ["LOGIN_QR_REQUIRED", "TONG_SIGN_FRESH_QR_REQUIRED", "EASY_LOGIN_A1_MISSING", "SSO_AUTHENTICATION_MISMATCH", "QR_EXPIRED", "QR_CANCELLED"].includes(row.error))
+        // 不取消在途写请求：先取得后端分配的任务编号，再决定本次能否清理。
+        const result = passwordLogin
+          ? await this.api.passwordLogin(instanceId, String(uin), password, this.controller.signal)
+          : await this.api.command(instanceId, renew ? "renew-qr" : "start", this.controller.signal, undefined, session.owner)
+        session.attemptId = result?.loginAttemptId
+        signal.throwIfAborted()
+        if (!session.attemptId) throw new Error("Tong.Bot 未返回登录任务编号，请更新管理服务")
+        if (passwordLogin) this.verifications.set(key, session)
+      }
+      password = undefined
       const deadline = Date.now() + this.config.loginTimeoutSeconds * 1000
       timeout = AbortSignal.timeout(this.config.loginTimeoutSeconds * 1000)
       signal = AbortSignal.any([this.controller.signal, timeout, cancelled.signal])
-      session.ready = true
       session.signal = signal
       let qrHash = ""
       let challengeId = null
       while (Date.now() < deadline) {
         signal.throwIfAborted()
         row = (await this.api.instances({ signal })).find(item => item.id === instanceId)
-        if (!row) throw new Error("登录实例已被删除")
-        if (row.online) {
+        signal.throwIfAborted()
+        this.checkLoginRow(row, session)
+        if (attached && !row.online) throw new Error("QQ 已离线，未确认登录成功")
+        if (row.online && row.uin) {
           qqLoggedIn = true
-          session.ready = true
-          session.signal = this.controller.signal
-          signal = this.controller.signal
+          session.owner = String(row.uin)
+          if (this.verifications.get(key) === session) this.verifications.delete(key)
+          signal = session.signal = AbortSignal.any([this.controller.signal, cancelled.signal])
           await session.hooks?.onChallenge?.(null)
           await session.hooks?.onQr?.(null)
           await session.hooks?.onState?.({
@@ -703,18 +607,28 @@ export default class TongAdapter {
           })
           const connection = await this.ensureConnection(row)
           await this.waitForOneBot(row, connection, cancelled.signal)
-          const message = await this.loginSuccessMessage()
+          // 离线时 OneBot 可以保留心跳，不能用等待前的在线快照或汇总状态报成功。
           signal.throwIfAborted()
-          await send(message)
-          return row
+          const connections = await this.api.connections({ signal })
+          const current = connections.find(item => item.id === connection.id)
+          const rows = await this.api.instances({ signal })
+          signal.throwIfAborted()
+          const latest = rows.find(item => item.id === instanceId)
+          this.checkLoginRow(latest, session)
+          if (!latest.online || !latest.uin) throw new Error("QQ 已离线，未确认登录成功")
+          if (!this.oneBotReady(latest, current)) throw new Error("OneBot 或 Yunzai 注册已断开，未确认登录成功")
+          await send(this.loginSuccessMessage(rows))
+          return latest
         }
         if (row.error) throw new Error(String(row.error))
+        if (row.connected === false && row.state === "stopped")
+          throw new DOMException("登录任务已停止或被替换", "AbortError")
         if (passwordLogin) {
           if (row.state?.startsWith("waiting-for-")) {
-            const { challenge } = await this.api.verification(instanceId, signal)
+            const { challenge } = await this.api.verification(instanceId, signal, session.attemptId)
+            signal.throwIfAborted()
             if (challenge && challenge.id !== challengeId && challenge.expiresAt > Date.now()) {
               session.challengeId = challenge.id
-              session.challengeExpiresAt = challenge.expiresAt
               if (challenge.kind === "captcha" && this.config.captchaAuto) {
                 // 自动模式只拉起轮询，由轮询任务统一发验证页与提交结果。
                 this.watchCaptcha(session, challenge, signal)
@@ -746,12 +660,9 @@ export default class TongAdapter {
             })
           }
         }
-        if (
-          !passwordLogin ||
-          row.state === "waiting-for-scan" ||
-          row.state === "waiting-for-confirm"
-        ) {
-          if (row.state === "waiting-for-confirm") {
+        const confirming = ["waiting-for-confirmation", "waiting-for-confirm"].includes(row.state)
+        if (!passwordLogin || row.state === "waiting-for-scan" || confirming) {
+          if (confirming) {
             await session.hooks?.onState?.({
               phase: "waiting-confirm",
               instanceId,
@@ -761,7 +672,8 @@ export default class TongAdapter {
               state: row.state,
             })
           }
-          const qr = await this.api.qr(instanceId, signal)
+          const qr = await this.api.qr(instanceId, signal, session.attemptId)
+          signal.throwIfAborted()
           if (qr) {
             const hash = createHash("sha256").update(qr).digest("hex")
             if (hash !== qrHash) {
@@ -787,56 +699,58 @@ export default class TongAdapter {
             : error instanceof Error
               ? error
               : new Error(String(error))
-      if (
-        (passwordAttempted || ((session.restarting || session.stopOnCancel) && !passwordLogin)) &&
-        !qqLoggedIn
-      ) {
+      if (!session.handoff && !qqLoggedIn && (session.attemptId || session.created)) {
         try {
-          const stopSignal = AbortSignal.timeout(5000)
-          const current = (await this.api.instances({ signal: stopSignal })).find(
-            item => item.id === instanceId,
-          )
+          const stopError = await session.stopTask
+          if (stopError) throw stopError
+          const cleanup = AbortSignal.timeout(5000)
+          const current = (await this.api.instances({ signal: cleanup })).find(item => item.id === instanceId)
           if (current?.online) qqLoggedIn = true
-          else if (current?.connected) await this.api.command(instanceId, "stop", stopSignal)
-        } catch (stopError) {
-          session.cleanupError = stopError
-          this.log("error", `登录任务停止失败：${stopError.message}`)
-          err.message += "；登录任务未能停止，请在 Tong.Bot 管理台检查"
-        }
-      }
-      if (!previouslyLoggedIn && !qqLoggedIn && (!passwordLogin || created)) {
-        try {
-          qqLoggedIn = await this.cleanupFailedInstance(instanceId)
+          else if (current && !session.handoff && !current.transferSuspended) {
+            const owned = session.attemptId && current.loginAttemptId === session.attemptId
+            const unused = !session.attemptId && !current.loginAttemptId && !current.connected && session.cleanupId
+            if (!session.stopTask && owned && current.connected && (passwordLogin || session.restarting || session.stopOnCancel))
+              await this.api.command(instanceId, "stop", cleanup, session.attemptId)
+            if (!session.handoff && session.created && (owned || unused) &&
+              current.pendingLogin === true && !current.uin && !current.hasTickets)
+              await this.api.deleteInstance(instanceId, cleanup, session.attemptId || session.cleanupId)
+          }
         } catch (cleanupError) {
-          session.cleanupError = cleanupError
-          this.log("error", `失败登录实例 ${instanceId} 清理失败：${cleanupError.message}`)
-          err.message += "；失败实例未能删除，请检查 Tong.Bot 管理服务"
+          if (cleanupError.status !== 404 && cleanupError.code !== "LOGIN_ATTEMPT_CHANGED" && cleanupError.code !== "ACCOUNT_ALREADY_ONLINE") {
+            this.log("error", `登录实例 ${instanceId} 清理失败：${cleanupError.message}`)
+            err.message += "；失败实例未能删除或停止，请检查 Tong.Bot 管理服务"
+          }
         }
       }
+      if (err.code === "LOGIN_ATTEMPT_CHANGED") throw new DOMException("已由新的登录请求替换", "AbortError")
       err.qqLoggedIn = qqLoggedIn
       throw err
     } finally {
-      this.instanceLocks.delete(instanceId)
+      if (!cancelled.signal.aborted) cancelled.abort()
+      if (this.instanceLocks.get(instanceId) === session) this.instanceLocks.delete(instanceId)
       if (this.verifications.get(key) === session) this.verifications.delete(key)
     }
   }
 
-  async verifyLogin(key, input, send) {
+  async verifyLogin(key, input, send, expectedSession, expectedChallenge) {
     const session = this.verifications.get(key)
-    if (!session || session.controller.signal.aborted)
+    if (expectedSession && session !== expectedSession) return
+    if (!session?.attemptId || session.controller.signal.aborted)
       throw new Error("当前会话没有待处理的密码登录任务")
     if (session.busy) throw new Error("验证结果正在提交，请稍候")
     session.busy = true
     try {
       const { instanceId, signal } = session
       signal.throwIfAborted()
-      const { challenge } = await this.api.verification(instanceId, signal)
+      const { challenge } = await this.api.verification(instanceId, signal, session.attemptId)
+      signal.throwIfAborted()
+      if (this.verifications.get(key) !== session || (expectedChallenge && challenge?.id !== expectedChallenge)) return
       if (!challenge) throw new Error("正在等待 QQ 返回下一步验证，请稍候")
       if (Date.now() >= challenge.expiresAt) throw new Error("本次验证已过期，请重新登录")
-      if (!input.trim()) return send(await verificationMessage(challenge, session.uin))
+      if (!input.trim()) return sendUntilCancelled(send, await verificationMessage(challenge, session.uin), signal)
       if (session.submittedId === challenge.id) throw new Error("此验证已提交，请等待下一步提示")
       const answer = verificationAnswer(challenge, input)
-      await this.api.verify(instanceId, challenge.id, answer, signal)
+      await this.api.verify(instanceId, challenge.id, answer, signal, session.attemptId)
       session.submittedId = challenge.id
       if (challenge.kind === "captcha") session.captcha = null
     } finally {
@@ -845,8 +759,8 @@ export default class TongAdapter {
   }
 
   cancelLogin(key) {
-    const session = this.verifications.get(key)
-    if (!session) throw new Error("当前会话没有待处理的密码登录任务")
+    const session = this.loginTasks.get(key)
+    if (!session?.passwordLogin) throw new Error("当前会话没有待处理的密码登录任务")
     session.controller.abort(new Error("密码登录已取消"))
     return this.pending.get(key)?.catch(() => {})
   }
@@ -857,32 +771,23 @@ export default class TongAdapter {
     session.controller.abort(new Error(reason))
     return this.pending.get(key)?.catch(() => {})
   }
-  async loginSuccessMessage() {
-    try {
-      const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(5000)])
-      const rows = await this.api.instances({ signal })
-      const accounts = new Set(
-        rows
-          .filter(row => this.selected(row) && row.uin && (row.online || row.hasTickets))
-          .map(row => String(row.uin)),
-      )
-      if (accounts.size) return `登录成功，共 ${accounts.size} 个账号`
-    } catch {}
-    return "登录成功"
+
+  checkLoginRow(row, session) {
+    if (!row) throw new Error("登录实例已被删除")
+    if ((row.loginAttemptId ?? null) !== (session.attemptId ?? null))
+      throw new DOMException("已由新的登录请求替换", "AbortError")
+    if (row.transferSuspended) throw new Error("实例已迁移并挂起，请先在管理台处理恢复")
+    if (session.owner && row.uin && String(row.uin) !== session.owner)
+      throw new Error("登录 QQ 与目标账号不一致")
   }
 
-  async cleanupFailedInstance(instanceId) {
-    // 清理独立于登录取消信号，卸载时也能删除未成功的扫码实例。
-    const signal = AbortSignal.timeout(5000)
-    const current = (await this.api.instances({ signal })).find(row => row.id === instanceId)
-    if (!current) return false
-    if (current.online || current.hasTickets) return true
-    try {
-      await this.api.deleteInstance(instanceId, signal)
-    } catch (err) {
-      if (err.status !== 404) throw err
-    }
-    return false
+  loginSuccessMessage(rows) {
+    const accounts = new Set(
+      rows
+        .filter(row => this.selected(row) && row.uin && (row.online || row.hasTickets))
+        .map(row => String(row.uin)),
+    )
+    return `登录成功，共 ${accounts.size} 个账号`
   }
 
   close() {
@@ -900,7 +805,8 @@ export default class TongAdapter {
           this.syncTask,
           this.syncPromise,
           ...this.pending.values(),
-          ...this.loginResumes.values(),
+          ...this.loginFlows,
+          this.loginQueue,
           ...this.connectionTasks.values(),
         ])
       } finally {
@@ -909,7 +815,6 @@ export default class TongAdapter {
         this.instanceLocks.clear()
         this.verifications.clear()
         this.loginTasks.clear()
-        this.loginResumes.clear()
         this.restoreCooldown.clear()
         this.connectionTasks.clear()
         this.syncErrors.clear()

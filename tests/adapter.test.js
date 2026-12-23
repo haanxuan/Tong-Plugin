@@ -59,6 +59,7 @@ async function fixture(t, overrides = {}) {
     logins: 0,
     creates: 0,
     updates: 0,
+    attempts: 0,
     starts: 0,
     cookie: "",
     expire: false,
@@ -85,8 +86,10 @@ async function fixture(t, overrides = {}) {
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined
-      const path = req.url.replace(/^\/admin\/api/, "")
-      state.requests.push({ path, method: req.method, body })
+      const url = new URL(req.url, `http://${req.headers.host}`)
+      const path = url.pathname.replace(/^\/admin\/api/, "")
+      const attemptId = url.searchParams.get("loginAttemptId")
+      state.requests.push({ path, method: req.method, body, attemptId, expectedUin: url.searchParams.get("expectedUin") })
       const json = (value, status = 200) => {
         res.writeHead(status, { "content-type": "application/json" })
         res.end(JSON.stringify(value))
@@ -115,6 +118,8 @@ async function fixture(t, overrides = {}) {
         state.creates++
         const row = instance({
           id: `instance-${state.creates}`,
+          pendingLogin: true,
+          hasTickets: false,
           displayName: body.displayName,
           profile: body.profile,
           uin: 0,
@@ -124,13 +129,16 @@ async function fixture(t, overrides = {}) {
           state: "stopped",
         })
         state.instances.push(row)
-        return json(row)
+        return json({ ...row, cleanupId: `cleanup-${row.id}` })
       }
       if (path.startsWith("/instances/") && req.method === "DELETE") {
         if (state.deleteFailure) return json({ error: { code: "DELETE_FAILED" } }, 500)
         const id = decodeURIComponent(path.slice("/instances/".length))
         const index = state.instances.findIndex(row => row.id === id)
         if (index < 0) return json({ error: { code: "ACCOUNT_NOT_FOUND" } }, 404)
+        const row = state.instances[index]
+        if (attemptId !== (row.loginAttemptId || `cleanup-${row.id}`) || row.online || row.uin || row.hasTickets || !row.pendingLogin || row.transferSuspended)
+          return json({ error: { code: "LOGIN_ATTEMPT_CHANGED" } }, 409)
         state.instances.splice(index, 1)
         state.connections = state.connections.filter(row => row.instanceId !== id)
         state.deletes++
@@ -143,11 +151,16 @@ async function fixture(t, overrides = {}) {
         if (state.passwordError) return json({ error: { code: state.passwordError } }, 409)
         const row = state.instances.find(item => path === `/instances/${item.id}/password-login`)
         if (!row) return json({ error: { code: "ACCOUNT_NOT_FOUND" } }, 404)
+        row.loginAttemptId = `attempt-${++state.attempts}`
         Object.assign(row, { connected: true, error: null, state: "authenticating" })
-        state.onPassword(row, body)
-        return json({ ok: true })
+        const { loginAttemptId } = row
+        await state.onPassword(row, body)
+        return json({ ok: true, loginAttemptId })
       }
       if (path.endsWith("/verification")) {
+        const row = state.instances.find(item => path.startsWith(`/instances/${item.id}/`))
+        if (attemptId && row?.loginAttemptId !== attemptId)
+          return json({ error: { code: "LOGIN_ATTEMPT_CHANGED" } }, 409)
         if (req.method === "GET") return json({ challenge: state.challenge })
         assert.equal(body.id, state.challenge.id)
         if (state.verifyError) return json({ error: { code: state.verifyError } }, 422)
@@ -157,19 +170,27 @@ async function fixture(t, overrides = {}) {
       if (path.endsWith("/stop")) {
         state.stops++
         const row = state.instances.find(item => path === `/instances/${item.id}/stop`)
+        if (attemptId && row?.loginAttemptId !== attemptId)
+          return json({ error: { code: "LOGIN_ATTEMPT_CHANGED" } }, 409)
         Object.assign(row, { connected: false, online: false, state: "stopped" })
         state.challenge = null
         return json({ ok: true })
       }
-      if (path.endsWith("/start")) {
+      if (path.endsWith("/start") || path.endsWith("/renew-qr")) {
         state.starts++
         if (state.startError) return json({ error: { code: state.startError } }, 409)
-        const row = state.instances.find(item => path === `/instances/${item.id}/start`)
+        const row = state.instances.find(item =>
+          path === `/instances/${item.id}/start` || path === `/instances/${item.id}/renew-qr`,
+        )
         if (!row) return json({ error: { code: "ACCOUNT_NOT_FOUND" } }, 404)
+        row.loginAttemptId = `attempt-${++state.attempts}`
         Object.assign(row, { connected: true, error: null, state: "waiting-for-scan" })
         return json(row)
       }
       if (path.endsWith("/qr")) {
+        const row = state.instances.find(item => path === `/instances/${item.id}/qr`)
+        if (attemptId && attemptId !== row?.loginAttemptId)
+          return json({ error: { code: "LOGIN_ATTEMPT_CHANGED" } }, 409)
         if (state.qrStatus === 202) return json({ code: "QR_NOT_READY" }, 202)
         if (state.qrStatus === 204) {
           res.writeHead(204)
@@ -257,7 +278,10 @@ async function fixture(t, overrides = {}) {
   adapter.load()
   state.onConnection = connection => {
     if (connection.instanceId === "*" && state.connected)
-      for (const row of state.instances) if (row.uin) bot[row.uin] = registeredBot(row.uin)
+      for (const row of state.instances) if (row.uin) {
+        bot[row.uin] = registeredBot(row.uin)
+        if (!bot.uin.includes(row.uin)) bot.uin.push(row.uin)
+      }
   }
   t.after(async () => {
     await adapter.close()
@@ -410,14 +434,15 @@ test("多账号共用一条全局反向 WS，且不注册自有消息机器人",
   assert.equal(state.connections[0].kind, "reverse_ws")
   assert.equal(state.connections[0].enabled, true)
   assert.equal(bot.events.length, 0)
-  assert.deepEqual(bot.uin, [])
+  assert.deepEqual(bot.uin, [123456, 654321])
+  assert.ok(bot.uin.every(id => bot[id].adapter.name === "OneBotv11"))
   assert.equal(
     state.requests.some(row => row.path.startsWith("/debug/")),
     false,
   )
 })
 
-test("升级时将旧实例级连接迁移到全局配置并清理同名重复项", async t => {
+test("升级时保留旧实例级同名连接，不自动迁移、删除或额外创建并行连接", async t => {
   const { state, adapter } = await fixture(t)
   const rows = [instance({ id: "legacy-1" }), instance({ id: "legacy-2", uin: 654321 })]
   state.instances.push(...rows)
@@ -432,12 +457,13 @@ test("升级时将旧实例级连接迁移到全局配置并清理同名重复�
       status: { state: "connected" },
     })),
   )
+  const original = structuredClone(state.connections)
   await adapter.syncAccounts()
-  assert.equal(state.connections.length, 1)
-  assert.equal(state.connections[0].id, "legacy-connection-1")
-  assert.equal(state.connections[0].instanceId, "*")
-  assert.equal(state.updates, 1)
-  assert.equal(state.connectionDeletes, 1)
+  assert.match(adapter.syncErrors.get("global"), /已保留原配置/)
+  assert.deepEqual(state.connections, original)
+  assert.equal(state.updates, 0)
+  assert.equal(state.connectionDeletes, 0)
+  assert.equal(state.requests.filter(r => r.path.startsWith("/onebot/") && r.method !== "GET").length, 0)
 })
 test("重复及并发同步不重复创建或更新连接", async t => {
   const { state, adapter } = await fixture(t)
@@ -468,6 +494,7 @@ test("新账号加入时复用全局连接，保留历史账号的 WS", async t 
       const row = state.instances.at(-1)
       Object.assign(row, { online: true, uin: 789012, state: "online" })
       bot[row.uin] = registeredBot(row.uin)
+      bot.uin.push(row.uin)
       state.connections[0].status.accounts.push({
         instanceId: row.id,
         state: "connected",
@@ -545,40 +572,40 @@ test("连接创建结果未知时不重发，下次同步读取并复用已保�
   assert.equal(state.connections.length, 1)
 })
 
-test("扫码默认 Linux，上线后配置 OneBot，等待核心适配器注册后报告成功", async t => {
+test("再次发起扫码会替换旧任务并创建新实例，旧任务不能抢回连接", async t => {
   const { state, adapter, bot } = await fixture(t)
-  let images = 0
-  const messages = []
-  const onMessage = message => {
-    messages.push(message)
-    if (Array.isArray(message)) {
-      images++
-      Object.assign(state.instances[0], { online: true, uin: 123456, state: "online" })
-    }
-  }
-  const pending = adapter.login({ key: "scan", requesterId: "2339890945" }, onMessage)
-  const resumed = []
-  await adapter.login({ key: "scan" }, message => {
-    resumed.push(message)
-    onMessage(message)
-  })
-  // 准备阶段不再回复过渡提示，直接等首个二维码或验证提示。
-  assert.deepEqual(resumed, [])
-  const row = await pending
-  assert.equal(row.profile, profiles.Linux)
-  assert.equal(images, 1)
-  assert.ok(Array.isArray(messages[0]))
-  assert.equal(messages[0][0], "机器人QQ 摄像头 扫码登录")
-  assert.deepEqual(messages[0][1].file, png)
-  assert.match(
-    row.displayName,
-    /^2339890945 - [0-9]{4}\/[0-9]{1,2}\/[0-9]{1,2} [0-9]{1,2}:[0-9]{2}$/,
+  let firstQr
+  const firstMessages = []
+  const first = adapter.login(
+    { key: "scan", requesterId: "2339890945" },
+    message => {
+      firstMessages.push(message)
+      if (Array.isArray(message)) firstQr?.()
+    },
+  ).catch(error => error)
+  await new Promise(resolve => (firstQr = resolve))
+
+  const secondMessages = []
+  const second = adapter.login(
+    { key: "scan", requesterId: "2339890945" },
+    message => {
+      secondMessages.push(message)
+      if (Array.isArray(message)) {
+        Object.assign(state.instances.at(-1), { online: true, uin: 123456, state: "online" })
+      }
+    },
   )
-  assert.equal(messages.length, 2)
-  assert.equal(state.deletes, 0)
-  assert.equal(state.connections.length, 1)
+  const row = await second
+  const oldResult = await first
+  assert.equal(oldResult.name, "AbortError")
+  assert.equal(row.profile, profiles.Linux)
+  assert.equal(state.creates, 2)
+  assert.equal(state.starts, 2)
+  assert.equal(state.deletes, 1)
+  assert.equal(firstMessages.filter(message => Array.isArray(message)).length, 1)
+  assert.equal(secondMessages.filter(message => Array.isArray(message)).length, 1)
+  assert.equal(secondMessages.at(-1), "登录成功，共 1 个账号")
   assert.equal(bot[123456].adapter.name, "OneBotv11")
-  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
   assert.equal(adapter.pending.size, 0)
 })
 
@@ -630,10 +657,13 @@ test("已有账号保持原协议，过滤实例白名单和其他适配器冲�
   assert.equal(row.profile, profiles.Mac)
   assert.equal(state.starts, 0)
   assert.equal(state.creates, 0)
-  await assert.rejects(
-    adapter.login({ key: "protocol", target: "123456", protocol: "Linux" }, () => {}),
-    /跨协议/,
+  const protectedRow = await adapter.login(
+    { key: "protocol", target: "123456", protocol: "Linux" },
+    () => {},
   )
+  assert.equal(protectedRow.profile, profiles.Mac)
+  assert.equal(state.creates, 0)
+  assert.equal(state.starts, 0)
   bot[123456] = { adapter: { name: "ICQQ" } }
   await assert.rejects(adapter.ensureConnection(row), /ICQQ/)
   adapter.config = { ...adapter.config, instanceIds: ["other"] }
@@ -645,10 +675,10 @@ test("卸载只停止登录管理，保留 OneBot 账号与服务端连接", asy
   state.instances.push(instance())
   await adapter.syncAccounts()
   const original = bot[123456]
-  adapter.loginResumes.set("review", Promise.resolve())
+  adapter.loginTasks.set("review", {})
   adapter.restoreCooldown.set("123456", Date.now())
   await adapter.close()
-  assert.equal(adapter.loginResumes.size, 0)
+  assert.equal(adapter.loginTasks.size, 0)
   assert.equal(adapter.restoreCooldown.size, 0)
   assert.equal(bot[123456], original)
   assert.equal(state.connections.length, 1)
@@ -814,6 +844,7 @@ test("启动失败仅删除本次实例，保留其他历史实例", async t => 
     ["unrelated"],
   )
   assert.equal(state.deletes, 1)
+  assert.equal(state.requests.find(r => r.method === "DELETE").attemptId, "cleanup-instance-1")
 })
 
 test("扫码等待超时删除未登录实例，相同二维码只发送一次", async t => {
@@ -978,7 +1009,7 @@ test("登录成功统计所选范围的成功 QQ，排除空实例、失败实�
   assert.deepEqual(messages, ["登录成功，共 2 个账号"])
 })
 
-test("账号统计接口不可用时引用回复登录成功，保留成功账号", async t => {
+test("最终在线状态不可用时禁止回复登录成功，保留账号", async t => {
   const { state, adapter } = await fixture(t)
   state.instances.push(instance())
   const originalWait = adapter.waitForOneBot.bind(adapter)
@@ -1001,7 +1032,7 @@ test("账号统计接口不可用时引用回复登录成功，保留成功账�
   ctx.adapter = adapter
   try {
     await command.Login()
-    assert.deepEqual(replies, [{ message: "登录成功", quote: true }])
+    assert.deepEqual(replies, [{ message: "统计失败", quote: true }])
     assert.equal(state.deletes, 0)
     assert.equal(state.instances.length, 1)
   } finally {
@@ -1090,7 +1121,7 @@ test("登录快速失败后仍忽略原消息的其他 Bot 副本，新发送的
   )
 })
 
-test("扫码期间再次发命令重发当前二维码，同一条消息的其他 Bot 副本仍去重", async t => {
+test("扫码期间再次发命令创建新实例，同一条消息的其他 Bot 副本仍去重", async t => {
   const { state, adapter } = await fixture(t)
   ctx.adapter = adapter
   t.after(() => (ctx.adapter = null))
@@ -1102,12 +1133,18 @@ test("扫码期间再次发命令重发当前二维码，同一条消息的其�
   })
   const pending = first.Login()
   await qrReady
-  const next = await loginCommand(groupLogin({ self_id: 654321, time: 1800000001 }), replies)
+  const next = await loginCommand(
+    groupLogin({ self_id: 654321, time: 1800000001 }),
+    replies,
+    message => {
+      if (Array.isArray(message))
+        Object.assign(state.instances.at(-1), { online: true, uin: 789012, state: "online" })
+    },
+  )
   const copy = await loginCommand(groupLogin({ self_id: 789012, time: 1800000001 }), replies)
   await Promise.all([next.Login(), copy.Login()])
-  assert.equal(state.creates, 1)
+  assert.equal(state.creates, 2)
   assert.equal(replies.filter(reply => Array.isArray(reply.message)).length, 2)
-  Object.assign(state.instances[0], { online: true, uin: 789012 })
   await pending
   assert.equal(replies.length, 3)
   assert.equal(replies.at(-1).message, "登录成功，共 1 个账号")
@@ -1481,14 +1518,24 @@ test("密码错误清理新实例，已有在线账号不会重复发送密码",
   assert.equal(state.passwordStarts, 1)
 })
 
-test("已有密码登录任务被拒绝时不停止或删除原任务", async t => {
+test("已有密码登录任务会被新的密码请求替换", async t => {
   const { adapter, state } = await fixture(t)
   state.instances.push(instance({ online: false, connected: true, hasTickets: true }))
-  await assert.rejects(
-    adapter.login(passwordRequest, () => {}),
-    /已有登录任务/,
-  )
-  assert.equal(state.passwordStarts, 0)
+  let prompted
+  const ready = new Promise(resolve => (prompted = resolve))
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+    prompted()
+  }
+  const first = adapter.login(passwordRequest, () => {}).catch(error => error)
+  await ready
+  state.onPassword = row => Object.assign(row, { online: true, uin: 123456, state: "online" })
+  const second = await adapter.login({ ...passwordRequest, password: "new password" }, () => {})
+  const old = await first
+  assert.equal(old.name, "AbortError")
+  assert.equal(second.uin, 123456)
+  assert.equal(state.passwordStarts, 2)
   assert.equal(state.stops, 0)
   assert.equal(state.deletes, 0)
 })
@@ -1635,127 +1682,98 @@ for (const cancel of [true, false])
     assert.equal(state.instances[0].id, "instance-1")
   })
 
-test("重复密码登录或仅发送登录指令会重发当前验证，不重复提交密码", async t => {
+test("重复密码登录会替换当前验证任务，不重复提交旧密码", async t => {
   const { adapter, state } = await fixture(t)
   let ready
-  const prompted = new Promise(resolve => {
-    ready = resolve
-  })
+  const prompted = new Promise(resolve => (ready = resolve))
   state.onPassword = row => {
     row.state = "waiting-for-device-choice"
     state.challenge = challenge("device_choice", { sms: false })
-  }
-  const firstMessages = []
-  const login = adapter.login(passwordRequest, message => {
-    firstMessages.push(message)
     ready()
-  })
+  }
+  const first = adapter.login(passwordRequest, () => {}).catch(error => error)
   await prompted
-  const messages = []
-  await Promise.all([
-    adapter.login(passwordRequest, message => messages.push(message)),
-    adapter.login(passwordRequest, () => assert.fail("并发继续不能重复回复")),
-  ])
-  assert.deepEqual(messages, ["推荐：#Tong验证 设备\n备用：#Tong验证 手机\n放弃：#Tong取消登录"])
-  await adapter.login({ key: passwordRequest.key }, message => messages.push(message))
-  assert.equal(messages.length, 2)
-  assert.equal(state.creates, 1)
-  assert.equal(state.passwordStarts, 1)
-  assert.equal(state.stops, 0)
-  Object.assign(state.instances[0], { online: true, uin: 123456, hasTickets: true })
-  await login
-  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
-  assert.equal(firstMessages.length, 1)
+  state.onPassword = row => Object.assign(row, { online: true, uin: 123456, state: "online" })
+  const second = await adapter.login({ ...passwordRequest, password: "new password" }, () => {})
+  const old = await first
+  assert.equal(old.name, "AbortError")
+  assert.equal(second.uin, 123456)
+  assert.equal(state.creates, 2)
+  assert.equal(state.passwordStarts, 2)
+  assert.equal(state.deletes, 1)
 })
 
-test("验证过期后重复密码登录先停止旧任务再重新开始，已有实例与票据保留", async t => {
+test("验证过期后新的密码登录直接替换旧任务并保留实例票据", async t => {
   const { adapter, state } = await fixture(t)
   state.instances.push(instance({ online: false, connected: false, hasTickets: true }))
   let ready
-  const prompted = new Promise(resolve => {
-    ready = resolve
-  })
+  const prompted = new Promise(resolve => (ready = resolve))
   state.onPassword = row => {
     row.state = "waiting-for-device-choice"
     state.challenge = challenge("device_choice")
+    ready()
   }
-  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  const first = adapter.login(passwordRequest, () => {}).catch(error => error)
   await prompted
-  const session = adapter.loginTasks.get(passwordRequest.key)
-  session.challengeExpiresAt = Date.now() - 1
-  state.challenge = null
   state.onPassword = (row, body) => {
-    assert.equal(state.stops, 1)
     assert.equal(body.password, "new password")
     Object.assign(row, { online: true, uin: 123456, state: "online" })
   }
-  const messages = []
-  await adapter.login({ ...passwordRequest, password: "new password" }, message =>
-    messages.push(message),
-  )
-  assert.equal((await first).name, "AbortError")
+  const result = await adapter.login({ ...passwordRequest, password: "new password" }, () => {})
+  const old = await first
+  assert.equal(old.name, "AbortError")
+  assert.equal(result.uin, 123456)
   assert.equal(state.creates, 0)
   assert.equal(state.passwordStarts, 2)
   assert.equal(state.deletes, 0)
   assert.equal(state.instances[0].hasTickets, true)
-  assert.match(messages[0], /重新开始登录/)
-  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
-  assert.equal(adapter.pending.size, 0)
-  assert.equal(adapter.instanceLocks.size, 0)
-  assert.equal(adapter.loginTasks.size, 0)
-  assert.equal(adapter.loginResumes.size, 0)
 })
 
-test("失效密码任务无密码时结束旧任务并提示重新输入，不改为扫码", async t => {
+test("重新发送无密码登录指令会结束旧密码任务并新建扫码实例", async t => {
   const { adapter, state } = await fixture(t)
   let ready
-  const prompted = new Promise(resolve => {
-    ready = resolve
-  })
+  const prompted = new Promise(resolve => (ready = resolve))
   state.onPassword = row => {
     row.state = "waiting-for-device-choice"
     state.challenge = challenge("device_choice")
+    ready()
   }
-  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  const first = adapter.login(passwordRequest, () => {}).catch(error => error)
   await prompted
-  state.challenge.expiresAt = Date.now() - 1
+  state.qrStatus = 200
   const messages = []
-  await adapter.login({ key: passwordRequest.key }, message => messages.push(message))
-  await first
-  assert.deepEqual(messages, ["原密码登录任务已结束，请重新发送 #QQ登录QQ号:密码"])
-  assert.equal(state.stops, 1)
+  const row = await adapter.login({ key: passwordRequest.key }, message => {
+    messages.push(message)
+    if (Array.isArray(message)) Object.assign(state.instances.at(-1), { online: true, uin: 123456 })
+  })
+  const old = await first
+  assert.equal(old.name, "AbortError")
+  assert.equal(row.uin, 123456)
   assert.equal(state.passwordStarts, 1)
-  assert.equal(state.starts, 0)
-  assert.equal(adapter.pending.size, 0)
+  assert.equal(state.starts, 1)
+  assert.equal(state.creates, 2)
+  assert.equal(state.deletes, 1)
+  assert.equal(messages.filter(message => Array.isArray(message)).length, 1)
 })
 
-test("扫码二维码失效时停止并清理旧实例，再次并发指令只重建一次", async t => {
+test("二维码失效后任务结束，用户再次发起登录可以重试", async t => {
   const { adapter, state } = await fixture(t)
   let ready
-  const prompted = new Promise(resolve => {
-    ready = resolve
-  })
-  const first = adapter.login({ key: "scan-restart" }, () => ready()).catch(error => error)
+  const prompted = new Promise(resolve => (ready = resolve))
+  const first = adapter.login({ key: "scan-retry" }, () => ready()).catch(error => error)
   await prompted
   state.qrStatus = 409
-  const messages = []
-  const send = message => {
-    messages.push(message)
-    if (typeof message === "string" && message.includes("重新开始")) state.qrStatus = 200
-    if (Array.isArray(message)) Object.assign(state.instances[0], { online: true, uin: 123456 })
-  }
-  await Promise.all([
-    adapter.login({ key: "scan-restart" }, send),
-    adapter.login({ key: "scan-restart" }, () => assert.fail("并发重启不能重复回复")),
-  ])
-  assert.equal((await first).name, "AbortError")
-  assert.equal(state.stops, 1)
+  const failed = await first
+  assert.equal(failed.code, "QR_CANCELLED")
   assert.equal(state.deletes, 1)
+  state.qrStatus = 200
+  const second = await adapter.login({ key: "scan-retry" }, message => {
+    if (Array.isArray(message)) Object.assign(state.instances[0], { online: true, uin: 123456 })
+  })
+  assert.equal(second.uin, 123456)
   assert.equal(state.creates, 2)
   assert.equal(state.starts, 2)
-  assert.equal(messages.filter(message => Array.isArray(message)).length, 1)
-  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
-  assert.equal(adapter.instanceLocks.size, 0)
+  assert.equal(state.deletes, 1)
 })
 
 test("同会话切换 QQ 时结束旧密码任务，再按新账号开始", async t => {
@@ -1783,95 +1801,72 @@ test("同会话切换 QQ 时结束旧密码任务，再按新账号开始", asyn
   assert.equal(state.instances[0].uin, 654321)
 })
 
-test("继续任务读取失败时保留旧任务，重启清理失败时不创建第二个任务", async t => {
+test("新的密码请求读取失败时保留旧任务", async t => {
   const { adapter, state } = await fixture(t)
   let ready
-  const prompted = new Promise(resolve => {
-    ready = resolve
-  })
+  const prompted = new Promise(resolve => (ready = resolve))
   state.onPassword = row => {
     row.state = "waiting-for-device-choice"
     state.challenge = challenge("device_choice")
+    ready()
   }
-  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
+  const first = adapter.login(passwordRequest, () => {}).catch(error => error)
   await prompted
   const read = t.mock.method(adapter.api, "instances", async () => {
     throw new Error("服务暂时不可用")
   })
-  await assert.rejects(
-    adapter.login(passwordRequest, () => {}),
-    /服务暂时不可用/,
-  )
+  await assert.rejects(adapter.login(passwordRequest, () => {}), /服务暂时不可用/)
   assert.equal(adapter.pending.size, 1)
   assert.equal(state.stops, 0)
   read.mock.restore()
-  state.deleteFailure = true
-  state.challenge.expiresAt = Date.now() - 1
-  await assert.rejects(
-    adapter.login(passwordRequest, () => {}),
-    /清理失败/,
-  )
-  await first
+  await adapter.cancelLogin(passwordRequest.key)
+  const old = await first
+  assert.match(old.message, /密码登录已取消/)
   assert.equal(state.passwordStarts, 1)
-  assert.equal(state.creates, 1)
-  assert.equal(adapter.pending.size, 0)
 })
 
-test("密码任务重新开始后再次发送登录可继续新任务，不被旧重启 Promise 阻塞", async t => {
+test("新的密码请求不会被旧任务 Promise 阻塞", async t => {
   const { adapter, state } = await fixture(t)
   let ready
-  const firstPrompt = new Promise(resolve => {
-    ready = resolve
-  })
+  const prompted = new Promise(resolve => (ready = resolve))
   state.onPassword = row => {
     row.state = "waiting-for-device-choice"
     state.challenge = challenge("device_choice")
+    ready()
   }
-  const first = adapter.login(passwordRequest, () => ready()).catch(error => error)
-  await firstPrompt
-  state.challenge.expiresAt = Date.now() - 1
-  let newReady
-  const newPrompt = new Promise(resolve => {
-    newReady = resolve
-  })
-  const restarted = adapter.login(passwordRequest, message => {
-    if (String(message).includes("推荐：")) newReady()
-  })
-  await newPrompt
-  const messages = []
-  await adapter.login(passwordRequest, message => messages.push(message))
-  assert.match(messages[0], /推荐：#Tong验证 设备/)
+  const first = adapter.login(passwordRequest, () => {}).catch(error => error)
+  await prompted
+  state.onPassword = row => Object.assign(row, { online: true, uin: 123456, state: "online" })
+  const second = await adapter.login({ ...passwordRequest, password: "new password" }, () => {})
+  const old = await first
+  assert.equal(old.name, "AbortError")
+  assert.equal(second.uin, 123456)
   assert.equal(state.passwordStarts, 2)
-  assert.equal(state.stops, 1)
-  Object.assign(state.instances[0], { online: true, uin: 123456 })
-  await restarted
-  await first
-  assert.equal(messages.at(-1), "登录成功，共 1 个账号")
 })
 
-test("已有无票据扫码实例失效清理后，按原 QQ 目标重试能创建新实例", async t => {
+test("已有无票据扫码实例失败后保留历史实例，按原 QQ 目标可再次发起", async t => {
   const { adapter, state } = await fixture(t)
   state.instances.push(
     instance({ id: "existing-scan", online: false, connected: false, hasTickets: false }),
   )
   let ready
-  const prompted = new Promise(resolve => {
-    ready = resolve
-  })
+  const prompted = new Promise(resolve => (ready = resolve))
   const request = { key: "target-scan", target: "123456" }
   const first = adapter.login(request, () => ready()).catch(error => error)
   await prompted
   state.qrStatus = 409
-  await adapter.login(request, message => {
-    if (typeof message === "string" && message.includes("重新开始")) state.qrStatus = 200
+  const failed = await first
+  assert.equal(failed.code, "QR_CANCELLED")
+  assert.equal(state.stops, 0)
+  assert.equal(state.deletes, 0)
+  assert.equal(state.creates, 0)
+  state.qrStatus = 200
+  const second = await adapter.login(request, message => {
     if (Array.isArray(message)) Object.assign(state.instances[0], { online: true, uin: 123456 })
   })
-  await first
-  assert.equal(state.stops, 1)
-  assert.equal(state.deletes, 1)
-  assert.equal(state.creates, 1)
+  assert.equal(second.uin, 123456)
   assert.equal(state.starts, 2)
-  assert.equal(state.instances[0].uin, 123456)
+  assert.equal(state.instances.length, 1)
 })
 
 test("滑块默认自动查询 Ticket，成功后自动提交并继续登录", async t => {
@@ -2142,4 +2137,204 @@ test("连接事件会记录 OneBotv11 的 WebSocket，供恢复使用", async t 
   assert.equal(adapter.botRefs.get("654321"), ws)
   adapter.host.emit("connect", { self_id: 123456, bot: { adapter: { name: "ICQQ" } } })
   assert.equal(adapter.botRefs.has("123456"), false)
+})
+
+function gate() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test("同秒重发按每个 Bot 的本地消息 ID 配对，重复投递和跨 Bot 副本只消费一次", async t => {
+  const { adapter } = await fixture(t)
+  let count = 0
+  adapter.loginFlow = async () => ++count
+  const receive = changes => adapter.login(loginRequest(groupLogin(changes)), () => {})
+  await receive({ message_id: 1 })
+  await receive({ message_id: 2 })
+  await receive({ message_id: 1 })
+  await receive({ self_id: 654321, message_id: -10 })
+  await receive({ self_id: 654321, message_id: -10 })
+  await receive({ self_id: 654321, message_id: -11 })
+  assert.equal(count, 2)
+  await receive({ message_id: 3, time: 1800000001100 })
+  await receive({ message_id: 4, time: 1800000001200 })
+  await receive({ self_id: 654321, message_id: -12, time: 1800000001200 })
+  await receive({ self_id: 654321, message_id: -13, time: 1800000001100 })
+  assert.equal(count, 4)
+  await receive({ message_id: 5, message_seq: 50, time: 1800000002 })
+  await receive({ self_id: 654321, message_id: 6, message_seq: 51, time: 1800000002 })
+  await receive({ self_id: 654321, message_id: 7, message_seq: 50, time: 1800000002 })
+  assert.equal(count, 6)
+})
+
+test("旧验证回复不返回时，同 QQ 的新请求和其他 QQ 都能完成，旧任务不能释放新锁", { timeout: 5000 }, async t => {
+  const { adapter, state } = await fixture(t, { loginTimeoutSeconds: 10 })
+  state.instances.push(instance({ online: false }), instance({ id: "other", uin: 654321, online: false }))
+  const entered = gate(), release = gate()
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+  }
+  const old = adapter.login(passwordRequest, () => {
+    entered.resolve()
+    return release.promise
+  }).catch(e => e)
+  await entered.promise
+  const started = gate(), finish = gate()
+  state.onPassword = async row => {
+    if (row.uin === 123456) {
+      started.resolve()
+      await finish.promise
+    }
+    Object.assign(row, { online: true, state: "online" })
+  }
+  try {
+    const newer = adapter.login({ ...passwordRequest, key: "second" }, () => {})
+    const other = adapter.login({ ...passwordRequest, key: "other", target: "654321", uin: "654321" }, () => {})
+    await started.promise
+    assert.equal((await old).name, "AbortError")
+    assert.equal((await other).uin, 654321)
+    assert.equal(adapter.instanceLocks.get("instance-1"), adapter.loginTasks.get("second"))
+    finish.resolve()
+    assert.equal((await newer).uin, 123456)
+    assert.equal(state.passwordStarts, 3)
+    assert.equal(state.stops, 0)
+    assert.equal(state.deletes, 0)
+  } finally {
+    finish.resolve()
+    release.resolve()
+  }
+})
+
+test("密码受理前拒绝验证，迟到的旧受理响应不能覆盖新验证会话", { timeout: 5000 }, async t => {
+  const { adapter, state } = await fixture(t)
+  state.instances.push(instance({ online: false }))
+  const entered = gate(), release = gate(), prompt = gate()
+  state.onPassword = async row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+    if (state.passwordStarts === 1) {
+      entered.resolve()
+      await release.promise
+    }
+  }
+  const old = adapter.login(passwordRequest, () => {}).catch(e => e)
+  await entered.promise
+  try {
+    await assert.rejects(adapter.verifyLogin(passwordRequest.key, "", () => {}), /没有待处理/)
+    assert.equal(state.requests.filter(r => r.path.endsWith("/verification")).length, 0)
+    const newer = adapter.login(passwordRequest, () => prompt.resolve()).catch(e => e)
+    await prompt.promise
+    release.resolve()
+    assert.equal((await old).name, "AbortError")
+    await adapter.verifyLogin(passwordRequest.key, "", () => {})
+    const queries = state.requests.filter(r => r.path.endsWith("/verification"))
+    assert.ok(queries.length >= 2 && queries.every(r => r.attemptId === "attempt-2"))
+    await adapter.cancelLogin(passwordRequest.key)
+    assert.match((await newer).message, /取消/)
+  } finally {
+    release.resolve()
+  }
+})
+
+for (const [reason, change, error] of [
+  ["核心掉线但心跳保留", state => { state.instances[0].online = false }, /已离线/],
+  ["任务被其他客户端接管", state => { state.instances[0].loginAttemptId = "other" }, /替换/],
+  ["注册列表已移除账号", (_, bot) => { bot.uin.length = 0 }, /注册已断开/],
+  ["只剩全局连接汇总", state => { delete state.connections[0].status.accounts }, /注册已断开/],
+  ["仅其他实例连接", state => { state.connections[0].status.accounts[0].instanceId = "other" }, /注册已断开/],
+]) test(`OneBot 接入阶段${reason}时不得报成功`, async t => {
+  const { adapter, state, bot } = await fixture(t)
+  state.instances.push(instance({ loginAttemptId: "first", hasTickets: true }))
+  const wait = adapter.waitForOneBot.bind(adapter)
+  adapter.waitForOneBot = async (...args) => {
+    const connection = await wait(...args)
+    change(state, bot)
+    return connection
+  }
+  const replies = []
+  await assert.rejects(adapter.login({ key: "check", target: "123456" }, reply => replies.push(reply)), error)
+  assert.deepEqual(replies, [])
+  assert.equal(state.deletes + state.stops, 0)
+})
+
+test("指定 QQ 跨协议新建扫码必须限制账号，错号不接入、不报成功、不删除历史", async t => {
+  const { adapter, state } = await fixture(t)
+  const history = instance({ id: "linux", online: false, hasTickets: true })
+  state.instances.push(history)
+  const before = structuredClone(history), messages = []
+  await assert.rejects(adapter.login({ key: "mac", target: "123456", protocol: "Mac" }, message => {
+    messages.push(message)
+    if (Array.isArray(message)) Object.assign(state.instances.at(-1), { online: true, uin: 654321 })
+  }), /目标账号不一致/)
+  assert.equal(state.instances.at(-1).profile, profiles.Mac)
+  assert.equal(state.requests.find(r => r.path.endsWith("/start")).expectedUin, "123456")
+  assert.deepEqual(history, before)
+  assert.equal(state.connections.length, 0)
+  assert.equal(state.deletes + state.stops, 0)
+  assert.equal(messages.length, 1)
+})
+
+test("明确实例 ID 不换协议、不换实例，无目标扫码新建且允许其他 QQ", async t => {
+  const { adapter, state } = await fixture(t)
+  const id = "33333333-3333-4333-8333-333333333333"
+  state.instances.push(instance({ id, online: false }))
+  await assert.rejects(adapter.login({ key: "id", target: id, protocol: "Mac" }, () => {}), /协议固定/)
+  state.qrStatus = 409
+  await assert.rejects(adapter.login({ key: "id", target: id }, () => {}), /QR_CANCELLED/)
+  assert.equal(state.creates, 0)
+  assert.equal(state.requests.find(r => r.path === `/instances/${id}/start`).expectedUin, "123456")
+  state.qrStatus = 200
+  const result = await adapter.login({ key: "id" }, message => {
+    if (Array.isArray(message)) Object.assign(state.instances.at(-1), { online: true, uin: 654321 })
+  })
+  assert.equal(result.uin, 654321)
+  assert.equal(state.creates, 1)
+  assert.equal(state.requests.find(r => r.path === `/instances/${result.id}/start`).expectedUin, null)
+})
+
+test("启动失败没有回收回执时不调用普通删除，响应丢失也不接管其他任务", async t => {
+  const { adapter, api, state } = await fixture(t)
+  const create = api.create.bind(api)
+  api.create = async (...args) => {
+    const row = await create(...args)
+    delete row.cleanupId
+    return row
+  }
+  state.startError = "CONNECT_FAILED"
+  await assert.rejects(adapter.login({ key: "empty" }, () => {}), /CONNECT_FAILED/)
+  state.startError = ""
+  api.create = create
+  const command = api.command.bind(api)
+  api.command = async (...args) => {
+    await command(...args)
+    throw new Error("启动响应丢失")
+  }
+  await assert.rejects(adapter.login({ key: "lost" }, () => {}), /启动响应丢失/)
+  assert.equal(state.requests.filter(r => r.method === "DELETE" || r.path.endsWith("/stop")).length, 0)
+  assert.equal(state.instances.length, 2)
+})
+
+
+test("异步自动验证不得提交给后继登录或同次登录的新挑战", async t => {
+  const { adapter, state } = await fixture(t)
+  state.instances.push(instance({ online: false }))
+  const ready = gate()
+  state.onPassword = row => {
+    row.state = "waiting-for-device-choice"
+    state.challenge = challenge("device_choice")
+  }
+  const login = adapter.login(passwordRequest, () => ready.resolve()).catch(e => e)
+  await ready.promise
+  const session = adapter.verifications.get(passwordRequest.key)
+  const reads = () => state.requests.filter(r => r.path.endsWith("/verification")).length
+  const before = reads()
+  await adapter.verifyLogin(passwordRequest.key, "设备", () => {}, { ...session }, state.challenge.id)
+  assert.equal(reads(), before)
+  await adapter.verifyLogin(passwordRequest.key, "设备", () => {}, session, "old-challenge")
+  assert.equal(reads(), before + 1)
+  assert.equal(state.requests.some(r => r.path.endsWith("/verification") && r.method === "POST"), false)
+  await adapter.cancelLogin(passwordRequest.key)
+  await login
 })

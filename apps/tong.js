@@ -2,7 +2,7 @@ import { ctx } from "../core/context.js"
 import { translateStatus } from "../core/errors.js"
 import { defaults, loadConfig, profiles } from "../core/config.js"
 import TongRuntime from "../core/runtime.js"
-import { loginRequest } from "../core/login.js"
+import { loginRequest, selectInstance } from "../core/login.js"
 import { parsePasswordLogin } from "../core/verification.js"
 
 export class TongCommand extends plugin {
@@ -184,9 +184,8 @@ export class TongCommand extends plugin {
         .replace(/^#Tong下线/i, "")
         .trim()
       if (!target) throw new Error("格式：#Tong下线 QQ号/实例ID（保留登录票据）")
-      const row = (await adapter.api.instances({ signal: adapter.controller.signal })).find(
-        row => row.id === target || String(row.uin) === target,
-      )
+      const rows = await adapter.api.instances({ signal: adapter.controller.signal })
+      const row = selectInstance(rows, target, { selected: item => adapter.selected(item), stopping: true })
       if (!row || !adapter.selected(row)) throw new Error("未找到可操作的 Tong 实例")
       if (adapter.instanceLocks.has(row.id))
         throw new Error("此实例仍有登录任务，请等待任务结束后再下线")
@@ -201,10 +200,10 @@ export class TongCommand extends plugin {
       [
         "#QQ登录：默认协议新建实例，扫码登录",
         "#QQ登录 Linux / Mac：指定协议扫码",
-        "#QQ登录 QQ号/实例ID：恢复已有实例登录",
+        "#QQ登录 QQ号/实例ID：优先恢复在线或最近登录的实例",
         "#QQ登录QQ号:密码：群聊、私聊或终端密码登录",
         "#QQ登录 Mac QQ号:密码：指定协议密码登录，也支持 Linux",
-        "#Tong验证 [验证码/操作]：查看或提交当前验证",
+        "#Tong验证 [验证码/操作]：继续当前验证；重新发登录指令会替换旧任务",
         "#Tong取消登录：取消当前密码登录任务",
         "#Tong账号 / #Tong状态：查看 Linux、Mac 和总数量",
         "#Tong下线 QQ号/实例ID：停止连接，保留票据",

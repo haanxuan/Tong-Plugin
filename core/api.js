@@ -153,18 +153,24 @@ export default class TongApi {
   instances(options) {
     return this.read("/instances", options)
   }
-  instancePath(id, suffix = "") {
-    return `/instances/${encodeURIComponent(id)}${suffix}`
+  instancePath(id, suffix = "", attemptId) {
+    const guard = attemptId ? `?loginAttemptId=${encodeURIComponent(attemptId)}` : ""
+    return `/instances/${encodeURIComponent(id)}${suffix}${guard}`
   }
   create(displayName, profile, signal) {
     return this.json("/instances", { method: "POST", body: { displayName, profile }, signal })
   }
-  deleteInstance(id, signal) {
-    return this.json(this.instancePath(id), { method: "DELETE", signal })
+  deleteInstance(id, signal, attemptId) {
+    if (!attemptId) throw new Error("缺少登录任务编号或回收回执，已保留实例")
+    return this.json(this.instancePath(id, "", attemptId), { method: "DELETE", signal })
   }
-  command(id, command, signal) {
-    if (!["start", "stop", "logout"].includes(command)) throw new Error("Tong 实例操作无效")
-    return this.json(this.instancePath(id, `/${command}`), { method: "POST", signal })
+  command(id, command, signal, attemptId, expectedUin) {
+    if (!["start", "renew-qr", "stop", "logout"].includes(command)) throw new Error("Tong 实例操作无效")
+    const path = this.instancePath(id, `/${command}`, attemptId)
+    const target = expectedUin && (command === "start" || command === "renew-qr")
+      ? `?expectedUin=${encodeURIComponent(expectedUin)}`
+      : ""
+    return this.json(path + target, { method: "POST", signal })
   }
   passwordLogin(id, uin, password, signal) {
     return this.json(this.instancePath(id, "/password-login"), {
@@ -173,18 +179,18 @@ export default class TongApi {
       signal,
     })
   }
-  verification(id, signal) {
-    return this.read(this.instancePath(id, "/verification"), { signal })
+  verification(id, signal, attemptId) {
+    return this.read(this.instancePath(id, "/verification", attemptId), { signal })
   }
-  verify(instanceId, id, answer, signal) {
-    return this.json(this.instancePath(instanceId, "/verification"), {
+  verify(instanceId, id, answer, signal, attemptId) {
+    return this.json(this.instancePath(instanceId, "/verification", attemptId), {
       method: "POST",
       body: { id, answer },
       signal,
     })
   }
-  async qr(id, signal) {
-    const response = await this.request(this.instancePath(id, "/qr"), { signal })
+  async qr(id, signal, attemptId) {
+    const response = await this.request(this.instancePath(id, "/qr", attemptId), { signal })
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel()
       return null
