@@ -17,6 +17,27 @@ export function supportGuoba() {
         group("基础设置"),
         { field: "enabled", label: "启用适配器", component: "Switch" },
         {
+          field: "localService",
+          label: "本机托管 Tong.Bot",
+          component: "Switch",
+          bottomHelpMessage:
+            "首次开启从 GitHub 官方安装到 data/TongBot，随云崽启停。仅支持 Windows / Linux x64，服务地址请填 http://127.0.0.1:端口。关闭后切回外部服务，保留本机数据。",
+        },
+        {
+          field: "githubProxy",
+          label: "GitHub 下载加速",
+          component: "Input",
+          bottomHelpMessage:
+            "留空直连。安装和更新时，填写 https://mirror.example 会在完整下载网址前加前缀；填写 https://mirror.example/{path} 则替换 github.com 域名。请换成自己的反代地址。",
+        },
+        {
+          field: "githubApiProxy",
+          label: "GitHub API 加速",
+          component: "Input",
+          bottomHelpMessage:
+            "留空直连 api.github.com。仅在版本查询受限时填写，格式同下载加速。该接口提供安装包校验值，请只使用可信的反代。",
+        },
+        {
           field: "baseUrl",
           label: "Tong.Bot 服务地址",
           component: "Input",
@@ -29,6 +50,42 @@ export function supportGuoba() {
           component: "Input",
           componentProps: { type: "password", autocomplete: "new-password" },
           bottomHelpMessage: "不回显已保存密码；留空保留。清空请编辑 config/Tong.yaml",
+        },
+        group("本机 Tong.Bot 自动更新"),
+        {
+          field: "autoUpdate.mode",
+          label: "发现新版本时",
+          component: "Select",
+          componentProps: {
+            options: [
+              { label: "仅通知（默认）", value: "notify" },
+              { label: "更新但不重启，下次启动生效", value: "update" },
+              { label: "更新并重启 Tong.Bot", value: "restart" },
+              { label: "关闭自动检查", value: "off" },
+            ],
+          },
+          bottomHelpMessage: "仅限本机托管。重启会短暂断开该服务的 QQ，不重启云崽。",
+        },
+        {
+          field: "autoUpdate.intervalMinutes",
+          label: "检查间隔（分钟）",
+          component: "InputNumber",
+          componentProps: { min: 1, max: 10080, precision: 0 },
+          bottomHelpMessage: "启动 1 分钟后首次检查，之后默认每 360 分钟检查一次。",
+        },
+        {
+          field: "autoUpdate.notifyIntervalSeconds",
+          label: "通知发送间隔（秒）",
+          component: "InputNumber",
+          componentProps: { min: 1, max: 300, precision: 0 },
+          bottomHelpMessage: "主人、私聊和群聊共用串行队列，上一条发送结束后默认等待 5 秒再发下一条。",
+        },
+        {
+          field: "autoUpdate.targets",
+          label: "更新通知目标",
+          component: "GTags",
+          componentProps: { allowAdd: true, allowDel: true },
+          bottomHelpMessage: "留空通知所有主人。填写后仅通知指定目标，每项填写 private:QQ号 或 group:群号，可混用。",
         },
         group("账号登录"),
         {
@@ -196,9 +253,14 @@ export function supportGuoba() {
           const config = { ...(await loadConfig()) }
           for (const key of Object.keys(defaults)) {
             if (!Object.hasOwn(data, key)) continue
-            if (key === "oneBot" || key === "webLogin") continue
+            if (["oneBot", "webLogin", "autoUpdate"].includes(key)) continue
             if (key === "password" && !data.password) continue
             config[key] = data[key]
+          }
+          config.autoUpdate = { ...config.autoUpdate }
+          for (const key of Object.keys(defaults.autoUpdate)) {
+            const value = data[`autoUpdate.${key}`] ?? data.autoUpdate?.[key]
+            if (value !== undefined) config.autoUpdate[key] = value
           }
           config.oneBot = { ...config.oneBot }
           for (const key of Object.keys(defaults.oneBot)) {

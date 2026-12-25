@@ -13,6 +13,17 @@ export const profiles = {
 
 export const defaults = {
   enabled: true,
+  // 默认沿用外部服务；开启后才在 data/TongBot 自动安装和启动。
+  localService: false,
+  // 下载和版本查询分别配置，留空直连 GitHub。
+  githubProxy: "",
+  githubApiProxy: "",
+  autoUpdate: {
+    mode: "notify",
+    intervalMinutes: 360,
+    notifyIntervalSeconds: 5,
+    targets: [],
+  },
   baseUrl: "http://127.0.0.1:8080",
   username: "",
   password: "",
@@ -126,10 +137,47 @@ export function validateWebLoginConfig(input = {}) {
   return web
 }
 
+function validateAutoUpdate(input = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    throw new Error("Tong autoUpdate 必须是对象")
+  const update = { ...defaults.autoUpdate, ...input }
+  if (!["off", "notify", "update", "restart"].includes(update.mode))
+    throw new Error("Tong autoUpdate.mode 必须是 off、notify、update 或 restart")
+  if (!Number.isInteger(update.intervalMinutes) || update.intervalMinutes < 1 || update.intervalMinutes > 10080)
+    throw new Error("Tong autoUpdate.intervalMinutes 必须是 1～10080 的整数")
+  if (!Number.isInteger(update.notifyIntervalSeconds) || update.notifyIntervalSeconds < 1 || update.notifyIntervalSeconds > 300)
+    throw new Error("Tong autoUpdate.notifyIntervalSeconds 必须是 1～300 的整数")
+  if (!Array.isArray(update.targets)) throw new Error("Tong autoUpdate.targets 必须是通知目标列表")
+  update.targets = [...new Set(update.targets.map(item => {
+    if (typeof item !== "string" || !/^(private|group):[1-9]\d{0,19}$/.test(item.trim()))
+      throw new Error("更新通知目标请填写 private:QQ号 或 group:群号")
+    return item.trim()
+  }))]
+  return update
+}
+
+function validateGithubProxy(value, field) {
+  if (value == null) return ""
+  if (typeof value !== "string") throw new Error(`Tong ${field} 必须为字符串`)
+  const text = value.trim()
+  if (!text) return ""
+  const proxy = text.replace(/\/+$/, "")
+  const base = proxy.replace(/\/\{(?:url|path)\}$/, "")
+  if (!/^https?:\/\/[^/]/i.test(base) || /[\s\\?#{}]/.test(base) || !URL.canParse(base))
+    throw new Error(`Tong ${field} 请填 HTTP(S) 地址，可在末尾加 /{url} 或 /{path}`)
+  const url = new URL(base)
+  if (url.username || url.password || url.port === "0")
+    throw new Error(`Tong ${field} 不能包含账号、密码或无效端口`)
+  return proxy
+}
+
 export function validateConfig(input = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw new Error("Tong 配置必须是对象")
   const config = { ...defaults, ...input }
+  config.autoUpdate = validateAutoUpdate(input.autoUpdate)
+  for (const field of ["githubProxy", "githubApiProxy"])
+    config[field] = validateGithubProxy(config[field], field)
   if (
     input.oneBot !== undefined &&
     (!input.oneBot || typeof input.oneBot !== "object" || Array.isArray(input.oneBot))
@@ -148,11 +196,17 @@ export function validateConfig(input = {}) {
     url.hash
   )
     throw new Error("Tong 服务地址必须是 HTTP(S) 地址，不能包含账号、查询参数或片段")
+  if (config.localService) {
+    if (url.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(url.hostname) ||
+      url.pathname !== "/" || url.port === "0")
+      throw new Error("本机托管需要将 baseUrl 设为 http://127.0.0.1:端口，例如 http://127.0.0.1:8080")
+    url.hostname = "127.0.0.1"
+  }
   config.baseUrl = url.href.replace(/\/+$/, "")
   resolveProtocol(config.defaultProtocol)
   for (const field of ["username", "password"])
     if (typeof config[field] !== "string") throw new Error(`Tong ${field} 必须为字符串`)
-  for (const field of ["enabled", "ignoreSelf", "captchaAuto"])
+  for (const field of ["enabled", "localService", "ignoreSelf", "captchaAuto"])
     if (typeof config[field] !== "boolean") throw new Error(`Tong ${field} 必须为布尔值`)
   for (const field of [
     "requestTimeoutMs",
@@ -380,6 +434,21 @@ export function watchConfig(
     clearTimeout(timer)
     unwatchFile(file, changed)
   }
+}
+
+// 安装可能耗时较长，只写开关，不覆盖下载期间用户保存的配置和注释。
+export function enableLocalService(expected) {
+  return withConfigFile(configPath, async () => {
+    const source = await fs.readFile(configPath, "utf8")
+    const document = YAML.parseDocument(source)
+    const changed = new Error("安装期间配置发生变化，请确认配置后重新发送 #Tong安装")
+    if (document.errors.length || !isDeepStrictEqual(validateConfig(document.toJS()), expected))
+      throw changed
+    document.set("localService", true)
+    const config = validateConfig(document.toJS())
+    if (!(await writeConfigFile(configPath, document.toString(), source))) throw changed
+    return config
+  })
 }
 
 export async function saveConfig(input) {

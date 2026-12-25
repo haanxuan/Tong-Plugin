@@ -2,7 +2,7 @@ import { ctx } from "../core/context.js"
 import { translateStatus } from "../core/errors.js"
 import { defaults, loadConfig, profiles } from "../core/config.js"
 import TongRuntime from "../core/runtime.js"
-import { loginRequest, selectInstance } from "../core/login.js"
+import { duplicateLogin, loginRequest, selectInstance } from "../core/login.js"
 import { parsePasswordLogin } from "../core/verification.js"
 
 export class TongCommand extends plugin {
@@ -47,6 +47,11 @@ export class TongCommand extends plugin {
           get permission() {
             return ctx.config?.permission ?? defaults.permission
           },
+        },
+        {
+          reg: /^#Tong(?:安装|启动|停止|重启|更新|服务状态)$/i,
+          fnc: "Service",
+          permission: "master",
         },
         {
           reg: /^#Tong帮助$/i,
@@ -195,6 +200,27 @@ export class TongCommand extends plugin {
     })
   }
 
+  async Service() {
+    if (!this.e?.isMaster) return true
+    const runtime = ctx.runtime
+    if (!runtime) return this.reply("Tong 插件尚未初始化", true)
+    const request = loginRequest(this.e)
+    if (!request || duplicateLogin(runtime.adapter.loginMessages, request.messageKey, request.receipt, request.messageTtl))
+      return true
+    const action = String(this.e.msg).replace(/^#Tong/i, "")
+    if (["安装", "更新", "重启", "停止"].includes(action))
+      await this.reply(`正在${action}本机 Tong.Bot，请稍候…`, true)
+    let message
+    try {
+      message = await runtime.manageService(action)
+    } catch (err) {
+      if (err.name === "AbortError") return true
+      message = `Tong.Bot ${action}失败：${err.message}`
+    }
+    await this.reply(message, true)
+    return true
+  }
+
   Help() {
     return this.reply(
       [
@@ -207,6 +233,10 @@ export class TongCommand extends plugin {
         "#Tong取消登录：取消当前密码登录任务",
         "#Tong账号 / #Tong状态：查看 Linux、Mac 和总数量",
         "#Tong下线 QQ号/实例ID：停止连接，保留票据",
+        ...(this.e?.isMaster ? [
+          "#Tong安装：安装到 data/TongBot 并随云崽启动",
+          "#Tong启动 / #Tong停止 / #Tong重启 / #Tong更新 / #Tong服务状态：管理本机服务",
+        ] : []),
       ].join("\n"),
       true,
     )

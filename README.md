@@ -6,35 +6,7 @@
 
 ## 安装与配置
 
-需要 Node.js 20.11 及以上版本，以及已配置好签名服务的 Tong.Bot
-
-1. 启动 Tong.Bot，完成管理台初始化
-2. 将插件放入崽的 `plugins/Tong-Plugin` 目录
-3. 在崽根目录运行 `pnpm install` 安装依赖
-4. 编辑 `config/Tong.yaml`，填写管理账号和密码
-
-```yaml
-baseUrl: http://127.0.0.1:8080
-username: "你的管理账号"
-password: "你的管理密码"
-defaultProtocol: Linux
-permission: master
-captchaAuto: true
-captchaPollIntervalMs: 2500
-captchaApiUrl: "https://captcha-nt-api.928100.xyz/"
-captchaPageBase: "https://CapNT.928100.xyz/"
-oneBot:
-  url: ""
-  accessToken: ""
-webLogin:
-  enabled: false
-  host: "127.0.0.1"
-  port: 8087
-  accessToken: ""
-  allowedOrigins: []
-  sessionTtlSeconds: 900
-  maxSessions: 20
-```
+需要 Node.js 20.11 及以上版本。将插件放入 `plugins/Tong-Plugin`，在云崽根目录运行 `pnpm install` 后重启崽
 
 修改 OneBot 地址、令牌等连接参数时，全局连接会重新建立
 
@@ -61,10 +33,5 @@ Tong.Bot 全部 QQ 账号共用一条全局反向 WebSocket 配置（`instanceId
 
 - 同一崽中的多个 Bot 收到同一条群命令时只处理一次，也可以 @指定 Bot 登录
 - 同一 QQ 请避免同时通过其他适配器接入
-- 卸载插件不会停止已保存的 OneBot 连接，需要下线时请先使用 `#Tong下线`
+- 使用外部服务时，卸载插件不会停止已保存的 OneBot 连接，需要下线时请先使用 `#Tong下线`
 - 兼容旧版 TRSS；旧版卸载插件后需重启云崽，才能停止后台配置同步
-
-## 测试
-
-在已安装依赖的 TRSS-Yunzai 根目录运行 `pnpm --dir plugins/Tong-Plugin test`，或进入插件目录运行 `pnpm test`  
-测试使用临时配置和模拟服务，不需要管理账号或实际扫码

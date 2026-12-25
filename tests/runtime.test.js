@@ -167,7 +167,8 @@ test("保存 YAML 自动更新权限和默认协议，保留已有 QQ、群消�
   await saveConfig({ ...config, permission: "all", defaultProtocol: "Mac" })
   await until(() => ctx.config.permission === "all")
   assert.equal(ctx.config.defaultProtocol, "Mac")
-  assert.ok(command.rule.every(rule => rule.permission === "all"))
+  assert.equal(command.rule.find(rule => rule.fnc === "Service").permission, "master")
+  assert.ok(command.rule.filter(rule => rule.fnc !== "Service").every(rule => rule.permission === "all"))
   assert.equal(previous.api.controller.signal.aborted, true)
   assert.equal(runtime.adapter.active, true)
   assert.deepEqual(bot.adapter, [runtime.adapter])
@@ -332,6 +333,23 @@ test("锅巴保存后自动生效，空密码和令牌保留旧值，校验失�
   assert.equal(await fs.readFile(configPath, "utf8"), previous)
   assert.equal((await loadConfig()).permission, "all")
   assert.equal(validateConfig(runtime.adapter.config).permission, "all")
+})
+
+test("锅巴可独立填写和清空 GitHub 下载与版本查询反代", async t => {
+  await fixture(t)
+  const panel = supportGuoba().configInfo
+  const Result = { ok: () => true, error: message => assert.fail(message) }
+  const proxies = { githubProxy: "https://download.example", githubApiProxy: "https://api.example/{path}" }
+  assert.ok(await panel.setConfigData(proxies, { Result }))
+  const saved = await panel.getConfigData()
+  for (const [key, value] of Object.entries(proxies)) {
+    assert.equal(panel.schemas.find(item => item.field === key).component, "Input")
+    assert.equal(saved[key], value)
+  }
+  assert.ok(await panel.setConfigData({ githubProxy: "", githubApiProxy: "" }, { Result }))
+  const cleared = await loadConfig()
+  assert.equal(cleared.githubProxy, "")
+  assert.equal(cleared.githubApiProxy, "")
 })
 
 test("原子保存只在完整 YAML 写好后替换，重命名失败保留旧文件并清理临时文件", async t => {
@@ -574,4 +592,124 @@ test("补齐写回失败保留原文件并清理临时文件，修复后可以�
   assert.deepEqual((await fs.readdir(path.dirname(configPath))).filter(file => file.endsWith(".tmp")), [])
   fs.rename.mock.restore()
   assert.equal((await loadConfig()).password, "keep-password")
+})
+
+test("本机托管默认关闭，安装仅限主人且保留配置注释，群消息只执行一次", async t => {
+  const { runtime, config } = await fixture(t, { permission: "all", password: "saved" })
+  assert.equal(config.localService, false)
+  assert.equal(supportGuoba().configInfo.schemas.find(row => row.field === "localService").component, "Switch")
+  await fs.appendFile(configPath, "\n# 保留备注\n")
+  const actions = []
+  t.mock.method(runtime.service, "run", async (action, target) => {
+    actions.push(action)
+    assert.equal(target.localService, true)
+    runtime.service.ready = true
+    return "安装成功"
+  })
+  const command = new TongCommand()
+  const rule = command.rule.find(item => item.fnc === "Service")
+  for (const action of ["安装", "启动", "停止", "重启", "更新", "服务状态"])
+    assert.ok(rule.reg.test(`#Tong${action}`))
+  assert.ok(!rule.reg.test("#Tong状态"))
+  assert.ok(!rule.reg.test("#Tong安装 https://example.com"))
+  command.e = { msg: "#Tong安装", group_id: 42, self_id: 10, user_id: 123456, time: 123, message_id: 1 }
+  const replies = []
+  command.reply = async text => replies.push(text)
+  await command.Service()
+  assert.equal(actions.length, 0)
+  command.e.isMaster = true
+  await command.Service()
+  command.e.self_id = 11
+  command.e.message_id = 2
+  await command.Service()
+  assert.deepEqual(actions, ["安装"])
+  assert.match(replies.at(-1), /随 Yunzai 启动/)
+  assert.equal(runtime.adapter.config.localService, true)
+  assert.equal((await loadConfig()).password, "saved")
+  assert.match(await fs.readFile(configPath, "utf8"), /# 保留备注/)
+})
+
+test("托管配置随启动、端口变化、禁用和退出生效，普通配置不拉起已手动停止的服务", async t => {
+  const { runtime, bot, config } = await fixture(t)
+  const events = []
+  t.mock.method(runtime.service, "run", async (action, cfg) => events.push(`${action} ${cfg.baseUrl}`))
+  t.mock.method(runtime.service, "close", async () => events.push("关闭"))
+  const local = { ...config, localService: true }
+  await runtime.update(local)
+  await runtime.manageService("停止")
+  await runtime.update({ ...local, username: "new" })
+  assert.deepEqual(events, ["启动 http://127.0.0.1:8080", "停止 http://127.0.0.1:8080"])
+  await runtime.update({ ...local, baseUrl: "localhost:9090" })
+  assert.deepEqual(events.slice(-2), ["关闭", "启动 http://127.0.0.1:9090"])
+  await runtime.update({ ...local, enabled: false })
+  assert.equal(events.at(-1), "关闭")
+  await runtime.update(local)
+  bot.emit("exit")
+  await runtime.close()
+  assert.equal(events.at(-1), "关闭")
+  runtime.start(true)
+  assert.equal(events.at(-1), "启动 http://127.0.0.1:8080")
+})
+
+test("安装失败不启用托管，安装中变更配置不被覆盖", async t => {
+  const { runtime, config } = await fixture(t)
+  t.mock.method(runtime.service, "execute", async () => { throw new Error("校验失败") })
+  await assert.rejects(runtime.manageService("安装"), /校验失败/)
+  assert.equal((await loadConfig()).localService, false)
+  runtime.service.execute.mock.mockImplementation(async () => saveConfig({ ...config, username: "edited" }))
+  await assert.rejects(runtime.manageService("安装"), /配置发生变化/)
+  assert.equal((await loadConfig()).username, "edited")
+  assert.equal((await loadConfig()).localService, false)
+})
+
+test("自动更新配置默认仅通知所有主人，锅巴保存、清空及校验生效", async t => {
+  const { config } = await fixture(t)
+  assert.deepEqual(config.autoUpdate, {
+    mode: "notify", intervalMinutes: 360, notifyIntervalSeconds: 5, targets: [],
+  })
+  const panel = supportGuoba().configInfo
+  const Result = { ok: () => true, error: () => false }
+  const targets = ["private:123456", "group:654321"]
+  const saved = { mode: "update", intervalMinutes: 30, notifyIntervalSeconds: 8, targets }
+  assert.ok(await panel.setConfigData({
+    "autoUpdate.mode": "update",
+    "autoUpdate.intervalMinutes": 30,
+    "autoUpdate.notifyIntervalSeconds": 8,
+    "autoUpdate.targets": [...targets, targets[0]],
+  }, { Result }))
+  assert.deepEqual((await loadConfig()).autoUpdate, saved)
+  for (const autoUpdate of [
+    { mode: "other" }, { intervalMinutes: 0 }, { targets: ["123456"] }, { targets: ["group:0"] },
+    { notifyIntervalSeconds: 0 }, { notifyIntervalSeconds: 301 }, { notifyIntervalSeconds: 1.5 },
+  ])
+    assert.equal(await panel.setConfigData({ autoUpdate }, { Result }), false)
+  assert.ok(await panel.setConfigData({ autoUpdate: { targets: [] } }, { Result }))
+  assert.deepEqual((await loadConfig()).autoUpdate, { ...saved, targets: [] })
+})
+
+test("仅本机托管定时检查，热更新关闭与卸载取消定时任务", async t => {
+  const { config, runtime } = await fixture(t)
+  assert.equal(runtime.updateTimer, null)
+  const calls = []
+  t.mock.method(runtime.service, "run", async action => { calls.push(action) })
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const tick = async ms => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const local = { ...config, localService: true, autoUpdate: { intervalMinutes: 3 } }
+  await runtime.update(local)
+  await tick(59999)
+  assert.deepEqual(calls, ["启动"])
+  await tick(1)
+  await tick(180000)
+  assert.deepEqual(calls, ["启动", "自动检查", "自动检查"])
+  await runtime.update({ ...local, autoUpdate: { mode: "off" } })
+  await tick(180000)
+  assert.equal(runtime.updateTimer, null)
+  await runtime.update(local)
+  await runtime.close()
+  await tick(180000)
+  assert.equal(runtime.updateTimer, null)
+  assert.equal(calls.length, 3)
 })

@@ -65,7 +65,8 @@ export default class TongAdapter {
   connectionCache = new Map()
   syncErrors = new Map()
 
-  constructor(config, host = globalThis.Bot, server = {}, { onLoad } = {}) {
+  constructor(config, host = globalThis.Bot, server = {}, { onLoad, service } = {}) {
+    this.service = service
     this.config = config
     this.host = host
     this.server = server
@@ -162,7 +163,7 @@ export default class TongAdapter {
   load() {
     if (this.active || this.closing || !this.config.enabled) return
     this.settings = connectionSettings(this.config, this.server)
-    this.api = new TongApi(this.config)
+    this.api = new TongApi(this.config, globalThis.fetch, this.service)
     this.controller = new AbortController()
     this.active = true
     this.exitHandler = () => this.close()
@@ -178,6 +179,11 @@ export default class TongAdapter {
     const signal = this.controller.signal
     let failures = 0
     while (!signal.aborted) {
+      // 本机服务安装、启动或暂停时不尝试认证，避免误连占用端口的其他服务。
+      if (this.config.localService && !this.api.available) {
+        await delay(1000, undefined, { signal }).catch(() => {})
+        continue
+      }
       let wait = this.config.syncIntervalMs
       try {
         const rows = await this.syncAccounts()

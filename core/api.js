@@ -16,7 +16,8 @@ function apiError(body, status) {
 
 // 独立于云崽运行时，便于使用真实管理服务或模拟服务验证。
 export default class TongApi {
-  constructor(config, fetchImpl = globalThis.fetch) {
+  constructor(config, fetchImpl = globalThis.fetch, service) {
+    this.service = service
     this.config = config
     this.fetch = fetchImpl
     this.baseUrl = config.baseUrl.replace(/\/+$/, "") + "/admin/api"
@@ -29,8 +30,17 @@ export default class TongApi {
     this.reads = new Map()
   }
 
+  get available() {
+    return !this.config.localService || Boolean(this.service?.ready)
+  }
+
+  checkService() {
+    if (!this.available) throw new Error("本机 Tong.Bot 尚未就绪，请检查 #Tong服务状态")
+  }
+
   async login() {
     this.controller.signal.throwIfAborted()
+    this.checkService()
     if (this.loginPromise) return this.loginPromise
     if (Date.now() < this.nextLoginAt)
       throw new Error("Tong 管理认证失败，请检查账号密码；稍后会自动重试")
@@ -67,6 +77,7 @@ export default class TongApi {
   async raw(endpoint, { method = "GET", body, signal, stream = false } = {}) {
     this.controller.signal.throwIfAborted()
     signal?.throwIfAborted()
+    this.checkService()
     const headers = {
       Accept: stream ? "text/event-stream" : "application/json",
       Origin: this.origin,
